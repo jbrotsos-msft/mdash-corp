@@ -3,12 +3,14 @@
 Provides product and review search backed by SQLite, plus a layout
 preview endpoint used by the admin's search card editor.
 """
+import html
 import os
+import re
 import sqlite3
 import tempfile
 import threading
 
-from flask import Blueprint, jsonify, render_template_string, request
+from flask import Blueprint, jsonify, request
 
 search_bp = Blueprint("search", __name__)
 
@@ -142,6 +144,30 @@ def search_reviews():
     return jsonify({"query": q, "results": results, "count": len(results)})
 
 
+_ALLOWED_PREVIEW_EXPR_RE = re.compile(
+    r"{{\s*product\.(id|name|description|price|category)\s*}}"
+)
+
+
+def _render_preview_layout(layout, product):
+    """Render a layout string substituting only allowed product fields."""
+    if not isinstance(layout, str) or len(layout) > 4096:
+        raise ValueError("Invalid layout")
+    if "{%" in layout or "%}" in layout or "{#" in layout or "#}" in layout:
+        raise ValueError("Unsupported template syntax")
+
+    def replace(match):
+        field_name = match.group(1)
+        return html.escape(str(product.get(field_name, "")))
+
+    rendered = _ALLOWED_PREVIEW_EXPR_RE.sub(replace, layout)
+
+    if "{{" in rendered or "}}" in rendered:
+        raise ValueError("Unsupported placeholder")
+
+    return rendered
+
+
 @search_bp.route("/preview", methods=["POST"])
 def preview_search_result():
     """Preview a search result card layout.
@@ -156,7 +182,7 @@ def preview_search_result():
     layout = data.get("layout")
     product_id = data.get("product_id")
 
-    if not layout or not product_id:
+    if not isinstance(layout, str) or not product_id:
         return jsonify({"error": "'layout' and 'product_id' required"}), 400
 
     conn = get_db()
@@ -170,10 +196,9 @@ def preview_search_result():
 
     product = dict(row)
 
-    # Render the product card with the provided layout
     try:
-        rendered = render_template_string(layout, product=product)
-    except Exception as e:
-        return jsonify({"error": f"Template rendering failed: {str(e)}"}), 400
+        rendered = _render_preview_layout(layout, product)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
     return jsonify({"rendered": rendered, "product_id": product_id})

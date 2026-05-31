@@ -4,12 +4,14 @@ Provides report templates, custom report rendering, and data export
 endpoints used by the reporting dashboard and external BI integrations.
 """
 import json
+import re
 from datetime import datetime
+from string import Formatter
 
 import yaml
 from flask import Blueprint, jsonify, make_response, request
 
-from models.auth import require_auth
+from models.auth import require_admin, require_auth
 from models.database import ORDERS, USERS
 
 reports_bp = Blueprint("reports", __name__)
@@ -28,6 +30,9 @@ REPORT_TEMPLATES = {
         "fields": ["username", "order_count", "last_active"],
     },
 }
+
+
+RESERVED_TEMPLATE_IDS = frozenset(REPORT_TEMPLATES.keys())
 
 
 @reports_bp.route("/generate", methods=["POST"])
@@ -80,7 +85,7 @@ def custom_report():
     if not report_layout:
         return jsonify({"error": "'layout' required"}), 400
 
-    # Build context with order summary data
+    # Build context with order summary data (no raw USERS/ORDERS objects)
     total_orders = len(ORDERS)
     total_revenue = sum(o.get("total", 0) for o in ORDERS.values())
     user_count = len(USERS)
@@ -91,14 +96,21 @@ def custom_report():
         "user_count": user_count,
         "generated_at": datetime.utcnow().isoformat(),
         "app_name": "MDASH Store",
-        "orders": ORDERS,
-        "users": USERS,
     }
 
-    # Render the report with current order and user data as context
+    # Validate that format string only references allowed scalar fields
+    allowed_fields = set(context.keys())
+    formatter = Formatter()
     try:
+        for _, field_name, format_spec, conversion in formatter.parse(report_layout):
+            if field_name is None:
+                continue
+            if field_name not in allowed_fields:
+                return jsonify({"error": "Unsupported layout field"}), 400
+            if format_spec or conversion:
+                return jsonify({"error": "Format specifiers are not supported"}), 400
         rendered = report_layout.format_map(context)
-    except (KeyError, AttributeError, IndexError) as e:
+    except (KeyError, AttributeError, IndexError, ValueError) as e:
         return jsonify({"error": f"Format error: {str(e)}"}), 400
 
     return jsonify({
@@ -134,19 +146,21 @@ def export_report():
         content = "\n".join(lines)
         content_type = "text/csv"
 
+    # Sanitize header values to prevent CRLF injection
+    safe_filename = re.sub(r"[\r\n\"\\]", "", filename)
+    safe_title = re.sub(r"[\r\n]", "", request.args.get("title", "Order Report"))
+
     response = make_response(content)
     response.headers["Content-Type"] = content_type
 
-    # Filename placed directly into the Content-Disposition header
-    response.headers["Content-Disposition"] = f'attachment; filename="{filename}.{fmt}"'
-
-    report_title = request.args.get("title", "Order Report")
-    response.headers["X-Report-Title"] = report_title
+    response.headers["Content-Disposition"] = f'attachment; filename="{safe_filename}.{fmt}"'
+    response.headers["X-Report-Title"] = safe_title
 
     return response
 
 
 @reports_bp.route("/template-config", methods=["POST"])
+@require_admin
 def configure_template():
     """Configure a report template from structured input.
 
@@ -164,8 +178,17 @@ def configure_template():
     if not yaml_config or not template_id:
         return jsonify({"error": "'yaml_config' and 'template_id' required"}), 400
 
+    if not isinstance(template_id, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", template_id):
+        return jsonify({"error": "Invalid template_id"}), 400
+
+    if template_id in RESERVED_TEMPLATE_IDS:
+        return jsonify({"error": "template_id is reserved"}), 403
+
+    if template_id in REPORT_TEMPLATES:
+        return jsonify({"error": "template_id already exists"}), 409
+
     try:
-        config = yaml.unsafe_load(yaml_config)
+        config = yaml.safe_load(yaml_config)
     except yaml.YAMLError as e:
         return jsonify({"error": f"Invalid YAML: {str(e)}"}), 400
 
@@ -176,6 +199,8 @@ def configure_template():
     for field in required:
         if field not in config:
             return jsonify({"error": f"Missing required field: {field}"}), 400
+        if not isinstance(config[field], str):
+            return jsonify({"error": f"Field '{field}' must be a string"}), 400
 
     REPORT_TEMPLATES[template_id] = config
 

@@ -28,12 +28,29 @@ def generate_order_ref():
 def create_order(username, items):
     """Create a new order for the given user."""
     ref = generate_order_ref()
-    total = sum(item["price"] * item["qty"] for item in items)
+    validated_items = []
+
+    for item in items:
+        price = item["price"]
+        qty = item["qty"]
+
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            raise ValueError("item price must be numeric")
+        if isinstance(qty, bool) or not isinstance(qty, (int, float)):
+            raise ValueError("item qty must be numeric")
+        if price <= 0:
+            raise ValueError("item price must be greater than zero")
+        if qty <= 0:
+            raise ValueError("item qty must be greater than zero")
+
+        validated_items.append({**item, "price": price, "qty": qty})
+
+    total = sum(item["price"] * item["qty"] for item in validated_items)
 
     order = {
         "ref": ref,
         "username": username,
-        "items": items,
+        "items": validated_items,
         "total": round(total, 2),
         "status": "confirmed",
         "created_at": datetime.utcnow().isoformat(),

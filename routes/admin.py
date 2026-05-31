@@ -15,7 +15,7 @@ ROLE_REQUESTS = {}
 
 
 @admin_bp.route("/role-request", methods=["POST"])
-@require_auth
+@require_admin
 def create_role_request():
     """Create a role change request for review."""
     data = request.get_json()

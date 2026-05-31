@@ -28,7 +28,10 @@ def place_order():
         if not all(k in item for k in ("item", "qty", "price")):
             return jsonify({"error": "Each item needs 'item', 'qty', and 'price'"}), 400
 
-    order = create_order(request.current_user, items)
+    try:
+        order = create_order(request.current_user, items)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     return jsonify({"message": "Order placed", "order": order}), 201
 
 
@@ -50,6 +53,9 @@ def get_order(ref):
     """
     order = get_order_by_ref(ref)
     if order is None:
+        return jsonify({"error": "Order not found"}), 404
+
+    if order["username"] != request.current_user:
         return jsonify({"error": "Order not found"}), 404
 
     # Enrich with user details for fulfillment display

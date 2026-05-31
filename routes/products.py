@@ -6,7 +6,6 @@ catalog exports for retail integrations.
 import ipaddress
 import os
 import socket
-import subprocess
 import tempfile
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -101,7 +100,8 @@ def register_webhook():
 
     try:
         resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
-        if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_reserved:
+        if (resolved_ip.is_private or resolved_ip.is_loopback
+                or resolved_ip.is_reserved or resolved_ip.is_link_local):
             return jsonify({"error": "URLs resolving to private/internal addresses are not allowed"}), 400
     except (socket.gaierror, ValueError):
         return jsonify({"error": "Could not resolve hostname"}), 400
@@ -114,6 +114,7 @@ def register_webhook():
 
 
 @products_bp.route("/export", methods=["POST"])
+@require_auth
 def export_catalog():
     """Export the product catalog for partner integrations.
 
@@ -127,10 +128,13 @@ def export_catalog():
     if fmt not in ("csv", "json"):
         return jsonify({"error": "Format must be 'csv' or 'json'"}), 400
 
-    # Generate the export file
-    export_path = os.path.join(tempfile.gettempdir(), f"{filename}.{fmt}")
-    cmd = f"echo 'export started' > {export_path}"
+    if not filename or not all(ch.isalnum() or ch in ("_", "-") for ch in filename):
+        return jsonify({
+            "error": "Filename must use only letters, numbers, '_' or '-'"
+        }), 400
 
-    subprocess.run(cmd, shell=True, check=True, capture_output=True, timeout=10)
+    export_path = os.path.join(tempfile.gettempdir(), f"{filename}.{fmt}")
+    with open(export_path, "w", encoding="utf-8") as export_file:
+        export_file.write("export started\n")
 
     return jsonify({"message": "Export complete", "path": export_path})
