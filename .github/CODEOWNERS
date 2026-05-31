@@ -1,0 +1,7 @@
+# Default reviewers for the MDash backend.
+* @mdash-platform/backend-maintainers
+
+# Infrastructure changes also need platform engineering review.
+/infra/                 @mdash-platform/platform-engineering
+/k8s/                   @mdash-platform/platform-engineering
+/.github/workflows/     @mdash-platform/platform-engineering @mdash-platform/backend-maintainers

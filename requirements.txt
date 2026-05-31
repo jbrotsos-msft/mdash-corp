@@ -1,0 +1,10 @@
+flask>=3.0
+pyjwt>=2.8
+pyyaml>=6.0
+lxml>=5.0
+gunicorn>=22.0
+
+# Observability — Azure Monitor / Application Insights exporter.
+# The wiring in app.py is gated on APPLICATIONINSIGHTS_CONNECTION_STRING
+# so this package is loaded only when telemetry is configured.
+azure-monitor-opentelemetry>=1.4

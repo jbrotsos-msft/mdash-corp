@@ -1,0 +1,22 @@
+target-version = "py311"
+line-length = 110
+exclude = [
+    ".venv",
+    "venv",
+    "__pycache__",
+    "build",
+    "dist",
+]
+
+[lint]
+# Conservative ruleset for an existing service — focus on real issues, not style churn.
+select = ["E", "F", "W", "I", "B"]
+ignore = [
+    "E402",  # module-level imports not at top of file (conftest.py sets env first)
+    "E501",  # line length handled by formatter
+    "B008",  # function calls in default arguments (Flask pattern)
+    "B904",  # raise ... from err (legacy code, low priority)
+]
+
+[lint.per-file-ignores]
+"tests/*" = ["F401", "F811"]
