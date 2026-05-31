@@ -4,7 +4,6 @@ Provides JWT-based authentication with token validation, expiry checks,
 and role-based access control.
 """
 import functools
-import hashlib
 import logging
 import os
 import secrets
@@ -14,6 +13,7 @@ import jwt
 from flask import jsonify, request
 
 from models.database import USERS
+from models.security import verify_password_record_or_dummy
 
 log = logging.getLogger(__name__)
 
@@ -107,9 +107,8 @@ def require_admin(f):
 def verify_password(username, password):
     """Verify a username/password combination against stored hash."""
     user = USERS.get(username)
-    if not user:
-        return None
-    password_hash = hashlib.sha256(password.encode()).hexdigest()
-    if password_hash != user["password_hash"]:
+    expected_hash = user.get("password_hash") if user else None
+    salt = user.get("password_salt") if user else None
+    if not verify_password_record_or_dummy(password, expected_hash, salt):
         return None
     return user

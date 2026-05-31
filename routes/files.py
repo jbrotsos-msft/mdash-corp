@@ -4,14 +4,16 @@ Provides file upload, download, import, and archive extraction endpoints.
 Uploads and archives are stored in configured working directories and
 processed for ingestion into the platform.
 """
-import base64
+import json
 import os
-import pickle
 import tempfile
 import zipfile
 
 from flask import Blueprint, jsonify, request
 from werkzeug.utils import secure_filename
+
+from models.auth import require_auth
+from models.security import SecurityValidationError, is_within_directory, parse_base64_json
 
 files_bp = Blueprint("files", __name__)
 
@@ -40,15 +42,8 @@ ALLOWED_UPLOAD_EXTENSIONS = {
 }
 
 
-def _is_within_directory(directory, target):
-    """Return True if target resolves inside directory."""
-    abs_dir = os.path.realpath(directory)
-    abs_target = os.path.realpath(target)
-    # Append the path separator so /var/foo doesn't accidentally match /var/foobar
-    return abs_target == abs_dir or abs_target.startswith(abs_dir + os.sep)
-
-
 @files_bp.route("/download")
+@require_auth
 def download_file():
     """Download a file from the exports directory by name.
 
@@ -65,7 +60,7 @@ def download_file():
 
     _ensure_storage_dirs()
     file_path = os.path.realpath(os.path.join(EXPORT_DIR, filename))
-    if not _is_within_directory(EXPORT_DIR, file_path):
+    if not is_within_directory(EXPORT_DIR, file_path):
         return jsonify({"error": "Access denied"}), 403
 
     if not os.path.exists(file_path):
@@ -80,6 +75,7 @@ def download_file():
 
 
 @files_bp.route("/upload", methods=["POST"])
+@require_auth
 def upload_file():
     """Upload a file to the uploads directory.
 
@@ -115,7 +111,7 @@ def upload_file():
         }), 413
 
     save_path = os.path.realpath(os.path.join(UPLOAD_DIR, filename))
-    if not _is_within_directory(UPLOAD_DIR, save_path):
+    if not is_within_directory(UPLOAD_DIR, save_path):
         return jsonify({"error": "Invalid upload path"}), 400
 
     _ensure_storage_dirs()
@@ -130,6 +126,7 @@ def upload_file():
 
 
 @files_bp.route("/import", methods=["POST"])
+@require_auth
 def import_data():
     """Import structured data from partner integrations.
 
@@ -144,30 +141,12 @@ def import_data():
     encoded_data = data["data"]
     label = data.get("label", "unnamed_import")
 
-    # Enforce size cap on the incoming payload to prevent excessive
-    # memory allocation during decode/deserialization.
-    if not isinstance(encoded_data, str) or len(encoded_data) > MAX_IMPORT_BYTES:
-        return jsonify({
-            "error": f"Payload exceeds maximum allowed size of {MAX_IMPORT_BYTES} bytes",
-        }), 413
-
     try:
-        raw_data = base64.b64decode(encoded_data)
-    except Exception:
-        return jsonify({"error": "Invalid base64 encoding"}), 400
+        imported_objects = parse_base64_json(encoded_data, MAX_IMPORT_BYTES)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-    if len(raw_data) > MAX_IMPORT_BYTES:
-        return jsonify({
-            "error": f"Decoded payload exceeds maximum allowed size of {MAX_IMPORT_BYTES} bytes",
-        }), 413
-
-    # Process the uploaded data
-    try:
-        imported_objects = pickle.loads(raw_data)
-    except Exception as e:
-        return jsonify({"error": f"Deserialization failed: {str(e)}"}), 400
-
-    result_summary = str(imported_objects)[:500]
+    result_summary = json.dumps(imported_objects, default=str)[:500]
 
     return jsonify({
         "message": "Data imported successfully",
@@ -178,6 +157,7 @@ def import_data():
 
 
 @files_bp.route("/extract", methods=["POST"])
+@require_auth
 def extract_archive():
     """Process a batch upload of product images or documents.
 
@@ -231,7 +211,7 @@ def extract_archive():
 
                 # Resolve against extract_dir and ensure containment
                 member_path = os.path.realpath(os.path.join(extract_dir, info.filename))
-                if not _is_within_directory(extract_dir, member_path):
+                if not is_within_directory(extract_dir, member_path):
                     return jsonify({
                         "error": f"Zip entry with path traversal detected: {info.filename}",
                     }), 400

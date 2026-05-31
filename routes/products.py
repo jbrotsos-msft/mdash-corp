@@ -3,17 +3,13 @@
 Manages the product catalog, partner webhook registrations, and
 catalog exports for retail integrations.
 """
-import ipaddress
-import os
-import socket
-import subprocess
 import tempfile
-from urllib.parse import urlparse
 from urllib.request import urlopen
 
 from flask import Blueprint, jsonify, request
 
-from models.auth import require_auth
+from models.auth import require_admin, require_auth
+from models.security import SecurityValidationError, safe_export_path, validate_public_http_url
 
 products_bp = Blueprint("products", __name__)
 
@@ -61,6 +57,7 @@ def list_products():
 
 
 @products_bp.route("/<product_id>", methods=["PATCH"])
+@require_admin
 def update_product(product_id):
     """Update a product's public-facing details.
 
@@ -75,7 +72,10 @@ def update_product(product_id):
     if not data:
         return jsonify({"error": "Request body required"}), 400
 
+    allowed_fields = {"name", "price", "stock", "category", "is_featured"}
     for key, value in data.items():
+        if key not in allowed_fields:
+            return jsonify({"error": f"Field '{key}' cannot be updated"}), 400
         product[key] = value
 
     return jsonify({"message": "Product updated", "product": product})
@@ -95,16 +95,10 @@ def register_webhook():
     if not url:
         return jsonify({"error": "URL required"}), 400
 
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return jsonify({"error": "Only http and https URLs are allowed"}), 400
-
     try:
-        resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
-        if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_reserved:
-            return jsonify({"error": "URLs resolving to private/internal addresses are not allowed"}), 400
-    except (socket.gaierror, ValueError):
-        return jsonify({"error": "Could not resolve hostname"}), 400
+        validate_public_http_url(url)
+    except (SecurityValidationError, OSError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
 
     response = urlopen(url, timeout=5)
     status = response.getcode()
@@ -114,6 +108,7 @@ def register_webhook():
 
 
 @products_bp.route("/export", methods=["POST"])
+@require_auth
 def export_catalog():
     """Export the product catalog for partner integrations.
 
@@ -127,10 +122,12 @@ def export_catalog():
     if fmt not in ("csv", "json"):
         return jsonify({"error": "Format must be 'csv' or 'json'"}), 400
 
-    # Generate the export file
-    export_path = os.path.join(tempfile.gettempdir(), f"{filename}.{fmt}")
-    cmd = f"echo 'export started' > {export_path}"
+    try:
+        export_path = safe_export_path(tempfile.gettempdir(), filename, fmt)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-    subprocess.run(cmd, shell=True, check=True, capture_output=True, timeout=10)
+    with open(export_path, "w", encoding="utf-8") as handle:
+        handle.write("export started\n")
 
     return jsonify({"message": "Export complete", "path": export_path})

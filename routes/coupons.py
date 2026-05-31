@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 
+from models.auth import require_auth
 from models.database import ORDERS
 
 coupons_bp = Blueprint("coupons", __name__)
@@ -64,6 +65,7 @@ def list_coupons():
 
 
 @coupons_bp.route("/apply", methods=["POST"])
+@require_auth
 def apply_coupon():
     """Apply a coupon code to an order.
 
@@ -99,6 +101,12 @@ def apply_coupon():
         order = ORDERS.get(order_ref)
         if not order:
             return jsonify({"error": "Order not found"}), 404
+        if order["username"] != request.current_user and request.current_role != "admin":
+            return jsonify({"error": "Access denied"}), 403
+        if order["status"] != "confirmed":
+            return jsonify({"error": "Coupon can only be applied to confirmed orders"}), 400
+        if any(discount["code"] == code for discount in ORDER_DISCOUNTS.get(order_ref, [])):
+            return jsonify({"error": "Coupon has already been applied to this order"}), 400
 
         # Apply the discount to the current order total
         discount_amount = round(order["total"] * (coupon["discount_percent"] / 100), 2)

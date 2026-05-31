@@ -5,13 +5,16 @@ wall. Submissions are persisted in SQLite and surfaced through the
 customer experience dashboard.
 """
 import html as html_module
+import json
 import os
 import sqlite3
-import subprocess
 import tempfile
 import threading
 
 from flask import Blueprint, jsonify, make_response, request
+
+from models.auth import require_auth
+from models.security import SecurityValidationError, rows_to_csv, safe_export_path
 
 feedback_bp = Blueprint("feedback", __name__)
 
@@ -188,6 +191,7 @@ def feedback_wall():
 
 
 @feedback_bp.route("/export")
+@require_auth
 def export_feedback():
     """Export customer feedback data for analytics.
 
@@ -197,14 +201,25 @@ def export_feedback():
     fmt = request.args.get("format", "csv")
     output_name = request.args.get("output", "feedback_export")
 
-    export_path = os.path.join(tempfile.gettempdir(), f"{output_name}.{fmt}")
-    cmd = f"sqlite3 {DB_PATH} \".mode {fmt}\" \".output {export_path}\" \"SELECT * FROM feedback;\""
+    if fmt not in {"csv", "json"}:
+        return jsonify({"error": "Format must be 'csv' or 'json'"}), 400
+    try:
+        export_path = safe_export_path(tempfile.gettempdir(), output_name, fmt)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, name, email, subject, message, rating, created_at FROM feedback")
+    rows = [dict(row) for row in cursor.fetchall()]
+    conn.close()
+
+    content = rows_to_csv(rows) if fmt == "csv" else json.dumps(rows, default=str, indent=2)
+    with open(export_path, "w", encoding="utf-8", newline="") as handle:
+        handle.write(content)
 
     return jsonify({
         "message": "Export complete",
         "path": export_path,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
+        "rows": len(rows),
     })

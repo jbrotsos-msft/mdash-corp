@@ -20,20 +20,27 @@ ORDER_COUNTER = {"value": 1000}
 
 def seed_data():
     """Populate the database with initial data."""
-    import hashlib
     import os
     import secrets
 
-    def get_password_hash(env_var):
+    from models.security import create_password_record
+
+    def get_password_record(env_var):
         """Read password from env var or generate a random one."""
         password = os.environ.get(env_var, secrets.token_urlsafe(32))
-        return hashlib.sha256(password.encode()).hexdigest()
+        password_hash, password_salt = create_password_record(password)
+        return password_hash, password_salt
+
+    alice_hash, alice_salt = get_password_record("SEED_PASSWORD_ALICE")
+    bob_hash, bob_salt = get_password_record("SEED_PASSWORD_BOB")
+    carol_hash, carol_salt = get_password_record("SEED_PASSWORD_CAROL")
 
     initial_users = [
         {
             "username": "alice.chen",
             "email": "alice.chen@contoso.com",
-            "password_hash": get_password_hash("SEED_PASSWORD_ALICE"),
+            "password_hash": alice_hash,
+            "password_salt": alice_salt,
             "role": "customer",
             "full_name": "Alice Chen",
             "shipping_address": "742 Evergreen Terrace, Springfield, IL 62704",
@@ -42,7 +49,8 @@ def seed_data():
         {
             "username": "bob.martinez",
             "email": "bob.martinez@contoso.com",
-            "password_hash": get_password_hash("SEED_PASSWORD_BOB"),
+            "password_hash": bob_hash,
+            "password_salt": bob_salt,
             "role": "customer",
             "full_name": "Bob Martinez",
             "shipping_address": "1600 Pennsylvania Ave, Washington, DC 20500",
@@ -51,7 +59,8 @@ def seed_data():
         {
             "username": "carol.admin",
             "email": "carol.admin@contoso.com",
-            "password_hash": get_password_hash("SEED_PASSWORD_CAROL"),
+            "password_hash": carol_hash,
+            "password_salt": carol_salt,
             "role": "admin",
             "full_name": "Carol Administrator",
             "shipping_address": "1 Microsoft Way, Redmond, WA 98052",

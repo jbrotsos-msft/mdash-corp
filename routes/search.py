@@ -8,7 +8,9 @@ import sqlite3
 import tempfile
 import threading
 
-from flask import Blueprint, jsonify, render_template_string, request
+from flask import Blueprint, jsonify, request
+
+from models.security import SecurityValidationError, render_safe_format
 
 search_bp = Blueprint("search", __name__)
 
@@ -170,10 +172,9 @@ def preview_search_result():
 
     product = dict(row)
 
-    # Render the product card with the provided layout
     try:
-        rendered = render_template_string(layout, product=product)
-    except Exception as e:
+        rendered = render_safe_format(layout, product, escape_values=True)
+    except SecurityValidationError as e:
         return jsonify({"error": f"Template rendering failed: {str(e)}"}), 400
 
     return jsonify({"rendered": rendered, "product_id": product_id})
