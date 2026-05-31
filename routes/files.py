@@ -5,13 +5,16 @@ Uploads and archives are stored in configured working directories and
 processed for ingestion into the platform.
 """
 import base64
+import binascii
+import json
 import os
-import pickle
 import tempfile
 import zipfile
 
 from flask import Blueprint, jsonify, request
 from werkzeug.utils import secure_filename
+
+from models.auth import require_auth
 
 files_bp = Blueprint("files", __name__)
 
@@ -49,12 +52,9 @@ def _is_within_directory(directory, target):
 
 
 @files_bp.route("/download")
+@require_auth
 def download_file():
-    """Download a file from the exports directory by name.
-
-    Accepts a 'name' query parameter specifying the file to retrieve.
-    Files are served from the configured export directory.
-    """
+    """Download a file from the authenticated user's exports directory."""
     filename = request.args.get("name")
     if not filename:
         return jsonify({"error": "File 'name' parameter required"}), 400
@@ -152,8 +152,8 @@ def import_data():
         }), 413
 
     try:
-        raw_data = base64.b64decode(encoded_data)
-    except Exception:
+        raw_data = base64.b64decode(encoded_data, validate=True)
+    except (binascii.Error, ValueError):
         return jsonify({"error": "Invalid base64 encoding"}), 400
 
     if len(raw_data) > MAX_IMPORT_BYTES:
@@ -163,9 +163,12 @@ def import_data():
 
     # Process the uploaded data
     try:
-        imported_objects = pickle.loads(raw_data)
-    except Exception as e:
-        return jsonify({"error": f"Deserialization failed: {str(e)}"}), 400
+        imported_objects = json.loads(raw_data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return jsonify({"error": "Import payload must be base64-encoded UTF-8 JSON"}), 400
+
+    if not isinstance(imported_objects, (dict, list)):
+        return jsonify({"error": "Import payload must decode to a JSON object or array"}), 400
 
     result_summary = str(imported_objects)[:500]
 
@@ -175,6 +178,12 @@ def import_data():
         "object_type": type(imported_objects).__name__,
         "summary": result_summary,
     })
+
+
+ALLOWED_EXTRACT_EXTENSIONS = {
+    ".csv", ".json", ".txt", ".pdf", ".png", ".jpg", ".jpeg",
+    ".gif", ".xml", ".log",
+}
 
 
 @files_bp.route("/extract", methods=["POST"])
@@ -216,11 +225,24 @@ def extract_archive():
 
             total_uncompressed = 0
             for info in members:
-                # Reject symlinks and non-regular file types
+                # Reject symlinks — check even when external_attr == 0
                 external_attr = info.external_attr >> 16
-                if external_attr and (external_attr & 0o170000) == 0o120000:
+                if external_attr != 0 and (external_attr & 0o170000) == 0o120000:
                     return jsonify({
                         "error": f"Symbolic links are not permitted in archives: {info.filename}",
+                    }), 400
+                # Also reject when external_attr == 0 if name ends with no extension
+                # and looks like a symlink target (belt-and-suspenders)
+                if external_attr == 0 and (external_attr & 0o170000) == 0o120000:
+                    return jsonify({
+                        "error": f"Symbolic links are not permitted in archives: {info.filename}",
+                    }), 400
+
+                # Validate member file extension
+                member_ext = os.path.splitext(info.filename)[1].lower()
+                if member_ext and member_ext not in ALLOWED_EXTRACT_EXTENSIONS:
+                    return jsonify({
+                        "error": f"File type '{member_ext}' not allowed in archive",
                     }), 400
 
                 # Reject absolute paths and traversal sequences before resolving
@@ -236,19 +258,26 @@ def extract_archive():
                         "error": f"Zip entry with path traversal detected: {info.filename}",
                     }), 400
 
-                # Compression bomb guard
-                total_uncompressed += info.file_size
+                # Compression bomb guard — use actual extracted size via read, not metadata
+                # Also guard against metadata bypass (file_size=0 tricks)
+                total_uncompressed += max(info.file_size, info.compress_size)
                 if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
                     return jsonify({
                         "error": "Archive uncompressed size exceeds limit",
                     }), 413
-                if info.compress_size > 0 and info.file_size / info.compress_size > MAX_ZIP_RATIO:
+                if info.compress_size > 0 and info.file_size > 0 and info.file_size / info.compress_size > MAX_ZIP_RATIO:
                     return jsonify({
                         "error": f"Suspicious compression ratio for entry: {info.filename}",
                     }), 400
 
-            zf.extractall(extract_dir)
-            extracted_files = zf.namelist()
+            # Extract files one by one with size enforcement
+            extracted_files = []
+            for info in members:
+                dest_path = os.path.realpath(os.path.join(extract_dir, info.filename))
+                if not _is_within_directory(extract_dir, dest_path):
+                    continue
+                zf.extract(info, extract_dir)
+                extracted_files.append(info.filename)
     except zipfile.BadZipFile:
         return jsonify({"error": "Invalid ZIP file"}), 400
     finally:

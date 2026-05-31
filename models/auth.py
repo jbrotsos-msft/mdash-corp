@@ -5,13 +5,16 @@ and role-based access control.
 """
 import functools
 import hashlib
+import hmac
 import logging
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 
 import jwt
 from flask import jsonify, request
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from models.database import USERS
 
@@ -104,12 +107,32 @@ def require_admin(f):
     return decorated
 
 
+_LEGACY_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def hash_password(password):
+    """Hash a password using scrypt (salted, key-stretched)."""
+    return generate_password_hash(password, method="scrypt")
+
+
+_DUMMY_PASSWORD_HASH = hash_password("__dummy_password__")
+
+
 def verify_password(username, password):
     """Verify a username/password combination against stored hash."""
     user = USERS.get(username)
-    if not user:
-        return None
-    password_hash = hashlib.sha256(password.encode()).hexdigest()
-    if password_hash != user["password_hash"]:
+    stored = user["password_hash"] if user else _DUMMY_PASSWORD_HASH
+
+    if _LEGACY_SHA256_RE.fullmatch(stored):
+        # Legacy SHA-256 path — migrate to scrypt on successful login
+        computed = hashlib.sha256(password.encode()).hexdigest()
+        if not hmac.compare_digest(stored, computed):
+            return None
+        if user:
+            user["password_hash"] = hash_password(password)
+        return user
+
+    # Modern scrypt path (werkzeug constant-time comparison)
+    if not check_password_hash(stored, password):
         return None
     return user

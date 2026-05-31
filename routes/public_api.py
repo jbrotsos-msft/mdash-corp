@@ -5,18 +5,57 @@ partner integrations and third-party clients. Authentication policy
 varies per route; cross-origin access is governed by the configured
 allowlist.
 """
+import ast
 import base64
-import importlib
+import binascii
 import ipaddress
+import json
+import operator
 import os
-import pickle
 import socket
 import subprocess
+import tempfile
 from urllib.parse import urlparse
 
-from flask import Blueprint, jsonify, make_response, render_template_string, request
+from flask import Blueprint, jsonify, make_response, request
+from jinja2 import StrictUndefined, TemplateError
+from jinja2.sandbox import SandboxedEnvironment
 
 public_api_bp = Blueprint("public_api", __name__)
+
+LAYOUT_ENV = SandboxedEnvironment(autoescape=True, undefined=StrictUndefined)
+LAYOUT_ENV.globals.clear()
+
+
+# AST-based safe arithmetic evaluator
+_ALLOWED_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_ALLOWED_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _eval_formula_node(node):
+    if isinstance(node, ast.Expression):
+        return _eval_formula_node(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BINOPS:
+        return _ALLOWED_BINOPS[type(node.op)](
+            _eval_formula_node(node.left),
+            _eval_formula_node(node.right),
+        )
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_UNARYOPS:
+        return _ALLOWED_UNARYOPS[type(node.op)](_eval_formula_node(node.operand))
+    raise ValueError("unsupported formula")
 
 
 @public_api_bp.route("/render", methods=["POST"])
@@ -36,7 +75,14 @@ def render_page():
     if not layout:
         return jsonify({"error": "'layout' field required"}), 400
 
-    rendered = render_template_string(layout, **context)
+    if not isinstance(context, dict):
+        return jsonify({"error": "'context' field must be an object"}), 400
+
+    try:
+        template = LAYOUT_ENV.from_string(layout)
+        rendered = template.render(**context)
+    except TemplateError:
+        return jsonify({"error": "Invalid layout template"}), 400
 
     response = make_response(rendered)
     response.headers["Content-Type"] = "text/html"
@@ -56,7 +102,14 @@ def public_calculate():
         return jsonify({"error": "'formula' field required"}), 400
 
     formula = data["formula"]
-    result = eval(formula)
+    if not isinstance(formula, str) or len(formula) > 256:
+        return jsonify({"error": "Invalid formula"}), 400
+
+    try:
+        parsed = ast.parse(formula, mode="eval")
+        result = _eval_formula_node(parsed)
+    except (SyntaxError, ValueError, TypeError, ZeroDivisionError):
+        return jsonify({"error": "Invalid formula"}), 400
 
     return jsonify({"formula": formula, "result": str(result)})
 
@@ -73,18 +126,24 @@ def transform_data():
     if not data:
         return jsonify({"error": "Request body required"}), 400
 
-    mapping = data.get("mapping", "")
+    mapping = data.get("mapping")
     input_data = data.get("data", {})
 
-    if not mapping:
-        return jsonify({"error": "'mapping' field required"}), 400
+    if not isinstance(mapping, dict) or not mapping:
+        return jsonify({"error": "'mapping' field must be a non-empty object"}), 400
 
-    local_scope = {"data": input_data, "result": None}
-    exec(mapping, {"__builtins__": __builtins__}, local_scope)
+    if not isinstance(input_data, dict):
+        return jsonify({"error": "'data' field must be an object"}), 400
+
+    result = {}
+    for output_key, source_key in mapping.items():
+        if not isinstance(output_key, str) or not isinstance(source_key, str):
+            return jsonify({"error": "mapping keys and values must be strings"}), 400
+        result[output_key] = input_data.get(source_key)
 
     return jsonify({
         "input": input_data,
-        "result": str(local_scope.get("result", "")),
+        "result": result,
     })
 
 
@@ -100,8 +159,11 @@ def deserialize_data():
     if not data or "payload" not in data:
         return jsonify({"error": "'payload' field required"}), 400
 
-    raw = base64.b64decode(data["payload"])
-    obj = pickle.loads(raw)
+    try:
+        raw = base64.b64decode(data["payload"], validate=True)
+        obj = json.loads(raw.decode("utf-8"))
+    except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError):
+        return jsonify({"error": "invalid JSON payload"}), 400
 
     return jsonify({
         "type": type(obj).__name__,
@@ -122,8 +184,12 @@ def read_file():
         return jsonify({"error": "'path' parameter required"}), 400
 
     allowed_dir = os.path.join(tempfile.gettempdir(), "mdash_exports")
+    allowed_base = os.path.realpath(allowed_dir)
     real_path = os.path.realpath(file_path)
-    if not real_path.startswith(os.path.realpath(allowed_dir)):
+    try:
+        if os.path.commonpath([allowed_base, real_path]) != allowed_base:
+            return jsonify({"error": "Access denied — path outside allowed directory"}), 403
+    except ValueError:
         return jsonify({"error": "Access denied — path outside allowed directory"}), 403
 
     with open(real_path, "r") as f:
@@ -144,7 +210,26 @@ def health_check():
         return jsonify({"error": "'target' field required"}), 400
 
     target = data["target"]
-    result = subprocess.run(target, shell=True, capture_output=True, text=True, timeout=30)
+    if not isinstance(target, str):
+        return jsonify({"error": "'target' must be a string"}), 400
+
+    allowed_checks = {
+        "uptime": ["uptime"],
+        "disk": ["df", "-h"],
+        "memory": ["free", "-m"],
+    }
+
+    cmd = allowed_checks.get(target)
+    if cmd is None:
+        return jsonify({"error": "unsupported target"}), 400
+
+    result = subprocess.run(
+        cmd,
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
     return jsonify({
         "target": target,
@@ -203,7 +288,8 @@ def webhook_test():
 
     try:
         resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
-        if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_reserved:
+        if (resolved_ip.is_private or resolved_ip.is_loopback
+                or resolved_ip.is_reserved or resolved_ip.is_link_local):
             return jsonify({"error": "URLs resolving to private/internal addresses are not allowed"}), 400
     except (socket.gaierror, ValueError):
         return jsonify({"error": "Could not resolve hostname"}), 400
@@ -220,42 +306,32 @@ def webhook_test():
 
 
 # Registry of built-in data processors for the pipeline endpoint
+MAX_PIPELINE_STEPS = 8
 PROCESSORS = {
-    "uppercase": {"module": "str", "callable": "upper"},
-    "lowercase": {"module": "str", "callable": "lower"},
-    "parse_json": {"module": "json", "callable": "loads"},
-    "encode_b64": {"module": "base64", "callable": "b64encode"},
+    "uppercase": str.upper,
+    "lowercase": str.lower,
+    "parse_json": json.loads,
+    "encode_b64": base64.b64encode,
 }
 
 
 def resolve_processor(processor_ref):
-    """Resolve a processor from the registry or a fully-qualified dotted path.
+    """Resolve a processor from the fixed allowlist.
 
-    Built-in processors are looked up by short name. Custom processors
-    can be specified as a dotted module path (e.g., 'json.dumps') for
-    extensibility — the module is dynamically imported and the callable
-    is resolved via attribute lookup.
+    Only processors explicitly listed in PROCESSORS are accessible.
+    Dynamic module imports are not supported.
     """
-    if processor_ref in PROCESSORS:
-        entry = PROCESSORS[processor_ref]
-        mod = importlib.import_module(entry["module"])
-        return getattr(mod, entry["callable"])
-
-    # Support fully-qualified dotted paths for custom processors
-    parts = processor_ref.rsplit(".", 1)
-    if len(parts) != 2:
+    if not isinstance(processor_ref, str):
         return None
-
-    module_path, func_name = parts
-    mod = importlib.import_module(module_path)
-    return getattr(mod, func_name)
+    func = PROCESSORS.get(processor_ref)
+    return func if callable(func) else None
 
 
 @public_api_bp.route("/process", methods=["POST"])
 def process_data():
     """Run a data processor on the provided input.
 
-    Accepts a processor name (built-in or dotted module path) and input
+    Accepts a processor name from the built-in allowlist and input
     data. The processor function is resolved and called with the input.
     Supports chaining multiple processors in sequence via a list.
     """
@@ -270,15 +346,20 @@ def process_data():
         return jsonify({"error": "'processor' field required"}), 400
 
     if isinstance(processor_ref, list):
-        # Pipeline mode: chain multiple processors
+        if len(processor_ref) > MAX_PIPELINE_STEPS:
+            return jsonify({"error": "Too many processors"}), 400
         current = input_data
         for ref in processor_ref:
+            if not isinstance(ref, str):
+                return jsonify({"error": "Processor names must be strings"}), 400
             func = resolve_processor(ref)
             if not func:
                 return jsonify({"error": f"Unknown processor: {ref}"}), 400
             current = func(current)
         result = current
     else:
+        if not isinstance(processor_ref, str):
+            return jsonify({"error": "Processor name must be a string"}), 400
         func = resolve_processor(processor_ref)
         if not func:
             return jsonify({"error": f"Unknown processor: {processor_ref}"}), 400

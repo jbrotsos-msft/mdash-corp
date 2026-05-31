@@ -4,10 +4,11 @@ Provides a public feedback submission form and a moderated feedback
 wall. Submissions are persisted in SQLite and surfaced through the
 customer experience dashboard.
 """
+import csv
 import html as html_module
 import os
+import re
 import sqlite3
-import subprocess
 import tempfile
 import threading
 
@@ -194,17 +195,27 @@ def export_feedback():
     Generates a report file from the feedback database for the
     customer experience team's weekly review.
     """
-    fmt = request.args.get("format", "csv")
+    fmt = request.args.get("format", "csv").lower()
+    if fmt != "csv":
+        return jsonify({"error": "unsupported format"}), 400
+
     output_name = request.args.get("output", "feedback_export")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", output_name):
+        return jsonify({"error": "invalid output name"}), 400
 
-    export_path = os.path.join(tempfile.gettempdir(), f"{output_name}.{fmt}")
-    cmd = f"sqlite3 {DB_PATH} \".mode {fmt}\" \".output {export_path}\" \"SELECT * FROM feedback;\""
+    export_path = os.path.join(tempfile.gettempdir(), f"{output_name}.csv")
 
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute("SELECT * FROM feedback;")
+        rows = cur.fetchall()
+        headers = [col[0] for col in cur.description]
+
+    with open(export_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(headers)
+        writer.writerows(rows)
 
     return jsonify({
         "message": "Export complete",
         "path": export_path,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
     })

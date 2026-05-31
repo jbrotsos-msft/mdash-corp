@@ -47,12 +47,18 @@ def checkout():
         if not name or qty is None or price is None:
             return jsonify({"error": "Each item needs 'item', 'qty', and 'price'"}), 400
 
-        if not isinstance(qty, (int, float)):
-            return jsonify({"error": "Quantity must be a number"}), 400
+        if isinstance(qty, bool) or not isinstance(qty, (int, float)) or qty <= 0:
+            return jsonify({"error": "Quantity must be a positive number"}), 400
+
+        if isinstance(price, bool) or not isinstance(price, (int, float)) or price <= 0:
+            return jsonify({"error": "Price must be a positive number"}), 400
 
         line_total = round(price * qty, 2)
         total += line_total
         line_items.append({"item": name, "qty": qty, "price": price, "line_total": line_total})
+
+    if total <= 0:
+        return jsonify({"error": "Total must be positive"}), 400
 
     # Deduct from the customer's running balance
     username = request.current_user
@@ -82,6 +88,9 @@ def refund_order():
     order = ORDERS.get(ref)
     if not order:
         return jsonify({"error": "Order not found"}), 404
+
+    if order.get("username") != request.current_user and request.current_role != "admin":
+        return jsonify({"error": "Forbidden"}), 403
 
     if order["status"] != "confirmed":
         return jsonify({"error": "Order is not eligible for refund"}), 400
