@@ -5,6 +5,7 @@ e-commerce platform.
 """
 import threading
 from datetime import datetime
+from secrets import token_hex
 
 from models.database import ORDER_COUNTER, ORDERS
 
@@ -22,7 +23,8 @@ def generate_order_ref():
         date_prefix = datetime.utcnow().strftime("%Y%m%d")
         sequence = ORDER_COUNTER["value"]
         ORDER_COUNTER["value"] += 1
-        return f"ORD-{date_prefix}-{sequence:04d}"
+        entropy = token_hex(3).upper()
+        return f"ORD-{date_prefix}-{sequence:04d}-{entropy}"
 
 
 def create_order(username, items):

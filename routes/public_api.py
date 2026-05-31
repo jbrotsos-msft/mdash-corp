@@ -6,15 +6,20 @@ varies per route; cross-origin access is governed by the configured
 allowlist.
 """
 import base64
-import importlib
-import ipaddress
+import json
 import os
-import pickle
-import socket
-import subprocess
-from urllib.parse import urlparse
+import sys
 
-from flask import Blueprint, jsonify, make_response, render_template_string, request
+from flask import Blueprint, jsonify, make_response, request
+from markupsafe import escape
+
+from models.security import (
+    SecurityValidationError,
+    parse_base64_json,
+    render_safe_format,
+    safe_numeric_formula,
+    validate_public_http_url,
+)
 
 public_api_bp = Blueprint("public_api", __name__)
 
@@ -36,7 +41,10 @@ def render_page():
     if not layout:
         return jsonify({"error": "'layout' field required"}), 400
 
-    rendered = render_template_string(layout, **context)
+    try:
+        rendered = render_safe_format(layout, context, escape_values=True)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     response = make_response(rendered)
     response.headers["Content-Type"] = "text/html"
@@ -56,7 +64,10 @@ def public_calculate():
         return jsonify({"error": "'formula' field required"}), 400
 
     formula = data["formula"]
-    result = eval(formula)
+    try:
+        result = safe_numeric_formula(formula)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify({"formula": formula, "result": str(result)})
 
@@ -79,12 +90,13 @@ def transform_data():
     if not mapping:
         return jsonify({"error": "'mapping' field required"}), 400
 
-    local_scope = {"data": input_data, "result": None}
-    exec(mapping, {"__builtins__": __builtins__}, local_scope)
+    if mapping not in PROCESSORS:
+        return jsonify({"error": "Unknown mapping"}), 400
+    result = PROCESSORS[mapping]["callable"](input_data)
 
     return jsonify({
         "input": input_data,
-        "result": str(local_scope.get("result", "")),
+        "result": result,
     })
 
 
@@ -100,8 +112,10 @@ def deserialize_data():
     if not data or "payload" not in data:
         return jsonify({"error": "'payload' field required"}), 400
 
-    raw = base64.b64decode(data["payload"])
-    obj = pickle.loads(raw)
+    try:
+        obj = parse_base64_json(data["payload"], 5 * 1024 * 1024)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify({
         "type": type(obj).__name__,
@@ -121,9 +135,9 @@ def read_file():
     if not file_path:
         return jsonify({"error": "'path' parameter required"}), 400
 
-    allowed_dir = os.path.join(tempfile.gettempdir(), "mdash_exports")
-    real_path = os.path.realpath(file_path)
-    if not real_path.startswith(os.path.realpath(allowed_dir)):
+    allowed_dir = os.path.realpath(os.path.join(tempfile.gettempdir(), "mdash_exports"))
+    real_path = os.path.realpath(os.path.join(allowed_dir, os.path.basename(file_path)))
+    if os.path.commonpath([allowed_dir, real_path]) != allowed_dir:
         return jsonify({"error": "Access denied — path outside allowed directory"}), 403
 
     with open(real_path, "r") as f:
@@ -143,14 +157,20 @@ def health_check():
     if not data or "target" not in data:
         return jsonify({"error": "'target' field required"}), 400
 
+    diagnostics = {
+        "python_version": lambda: {"stdout": sys.version, "stderr": "", "returncode": 0},
+        "working_directory": lambda: {"stdout": os.getcwd(), "stderr": "", "returncode": 0},
+    }
     target = data["target"]
-    result = subprocess.run(target, shell=True, capture_output=True, text=True, timeout=30)
+    if target not in diagnostics:
+        return jsonify({"error": "Unsupported health-check target"}), 400
+    result = diagnostics[target]()
 
     return jsonify({
         "target": target,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
-        "returncode": result.returncode,
+        "stdout": result["stdout"],
+        "stderr": result["stderr"],
+        "returncode": result["returncode"],
     })
 
 
@@ -165,15 +185,19 @@ def dynamic_page():
     body = request.args.get("body", "")
     style = request.args.get("style", "")
 
+    safe_title = escape(title)
+    safe_body = escape(body)
+    safe_style = escape(style)
+
     html = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>{title}</title>
-    <style>{style}</style>
+    <title>{safe_title}</title>
+    <style>{safe_style}</style>
 </head>
 <body>
-    <h1>{title}</h1>
-    <div class="content">{body}</div>
+    <h1>{safe_title}</h1>
+    <div class="content">{safe_body}</div>
 </body>
 </html>"""
 
@@ -197,16 +221,10 @@ def webhook_test():
     if not url:
         return jsonify({"error": "'url' field required"}), 400
 
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return jsonify({"error": "Only http and https URLs are allowed"}), 400
-
     try:
-        resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
-        if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_reserved:
-            return jsonify({"error": "URLs resolving to private/internal addresses are not allowed"}), 400
-    except (socket.gaierror, ValueError):
-        return jsonify({"error": "Could not resolve hostname"}), 400
+        validate_public_http_url(url)
+    except (SecurityValidationError, OSError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
 
     response = urlopen(url, timeout=10)
     body = response.read(4096).decode("utf-8", errors="replace")
@@ -221,10 +239,10 @@ def webhook_test():
 
 # Registry of built-in data processors for the pipeline endpoint
 PROCESSORS = {
-    "uppercase": {"module": "str", "callable": "upper"},
-    "lowercase": {"module": "str", "callable": "lower"},
-    "parse_json": {"module": "json", "callable": "loads"},
-    "encode_b64": {"module": "base64", "callable": "b64encode"},
+    "uppercase": {"callable": lambda value: str(value).upper()},
+    "lowercase": {"callable": lambda value: str(value).lower()},
+    "parse_json": {"callable": lambda value: json.loads(str(value))},
+    "encode_b64": {"callable": lambda value: base64.b64encode(str(value).encode("utf-8")).decode("ascii")},
 }
 
 
@@ -236,19 +254,8 @@ def resolve_processor(processor_ref):
     extensibility — the module is dynamically imported and the callable
     is resolved via attribute lookup.
     """
-    if processor_ref in PROCESSORS:
-        entry = PROCESSORS[processor_ref]
-        mod = importlib.import_module(entry["module"])
-        return getattr(mod, entry["callable"])
-
-    # Support fully-qualified dotted paths for custom processors
-    parts = processor_ref.rsplit(".", 1)
-    if len(parts) != 2:
-        return None
-
-    module_path, func_name = parts
-    mod = importlib.import_module(module_path)
-    return getattr(mod, func_name)
+    entry = PROCESSORS.get(processor_ref)
+    return entry["callable"] if entry else None
 
 
 @public_api_bp.route("/process", methods=["POST"])

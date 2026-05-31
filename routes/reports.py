@@ -11,6 +11,7 @@ from flask import Blueprint, jsonify, make_response, request
 
 from models.auth import require_auth
 from models.database import ORDERS, USERS
+from models.security import SecurityValidationError, render_safe_format, sanitize_header_value
 
 reports_bp = Blueprint("reports", __name__)
 
@@ -53,9 +54,9 @@ def generate_report():
         return jsonify({"error": "Template not found"}), 404
 
     try:
-        rendered = template["format_string"].format_map(values)
-    except (KeyError, IndexError) as e:
-        return jsonify({"error": f"Missing template variable: {str(e)}"}), 400
+        rendered = render_safe_format(template["format_string"], values)
+    except SecurityValidationError as e:
+        return jsonify({"error": str(e)}), 400
 
     return jsonify({
         "report": rendered,
@@ -65,6 +66,7 @@ def generate_report():
 
 
 @reports_bp.route("/custom", methods=["POST"])
+@require_auth
 def custom_report():
     """Generate a custom-formatted report for the BI dashboard.
 
@@ -91,15 +93,13 @@ def custom_report():
         "user_count": user_count,
         "generated_at": datetime.utcnow().isoformat(),
         "app_name": "MDASH Store",
-        "orders": ORDERS,
-        "users": USERS,
     }
 
     # Render the report with current order and user data as context
     try:
-        rendered = report_layout.format_map(context)
-    except (KeyError, AttributeError, IndexError) as e:
-        return jsonify({"error": f"Format error: {str(e)}"}), 400
+        rendered = render_safe_format(report_layout, context)
+    except SecurityValidationError as e:
+        return jsonify({"error": str(e)}), 400
 
     return jsonify({
         "report": rendered,
@@ -115,7 +115,7 @@ def export_report():
     Accepts a 'filename' parameter to set the download name and a 'format'
     parameter ('json' or 'csv'). Returns the data with appropriate headers.
     """
-    filename = request.args.get("filename", "report")
+    filename = sanitize_header_value(request.args.get("filename", "report"), "report")
     fmt = request.args.get("format", "json")
 
     if fmt not in ("json", "csv"):
@@ -140,13 +140,14 @@ def export_report():
     # Filename placed directly into the Content-Disposition header
     response.headers["Content-Disposition"] = f'attachment; filename="{filename}.{fmt}"'
 
-    report_title = request.args.get("title", "Order Report")
+    report_title = sanitize_header_value(request.args.get("title", "Order Report"), "Order Report")
     response.headers["X-Report-Title"] = report_title
 
     return response
 
 
 @reports_bp.route("/template-config", methods=["POST"])
+@require_auth
 def configure_template():
     """Configure a report template from structured input.
 
@@ -165,7 +166,7 @@ def configure_template():
         return jsonify({"error": "'yaml_config' and 'template_id' required"}), 400
 
     try:
-        config = yaml.unsafe_load(yaml_config)
+        config = yaml.safe_load(yaml_config)
     except yaml.YAMLError as e:
         return jsonify({"error": f"Invalid YAML: {str(e)}"}), 400
 

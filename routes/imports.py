@@ -3,12 +3,17 @@
 Provides ingestion endpoints used by partner integrations to push
 inventory, order, and metrics data into the platform.
 """
-import base64
-import marshal
 import os
 
 from flask import Blueprint, current_app, jsonify, request
 from lxml import etree
+
+from models.security import (
+    SecurityValidationError,
+    parse_base64_json,
+    safe_eval_expression,
+    safe_numeric_formula,
+)
 
 imports_bp = Blueprint("imports", __name__)
 
@@ -26,8 +31,14 @@ def import_xml():
 
     xml_data = data["xml_data"]
 
-    parser = etree.XMLParser(resolve_entities=True, dtd_validation=False, no_network=False)
-    root = etree.fromstring(xml_data.encode(), parser)
+    if "<!DOCTYPE" in xml_data.upper():
+        return jsonify({"error": "DOCTYPE declarations are not allowed"}), 400
+
+    parser = etree.XMLParser(resolve_entities=False, dtd_validation=False, no_network=True, huge_tree=False)
+    try:
+        root = etree.fromstring(xml_data.encode(), parser)
+    except etree.XMLSyntaxError as exc:
+        return jsonify({"error": f"Invalid XML: {str(exc)}"}), 400
 
     items = []
     for element in root.iter():
@@ -58,7 +69,10 @@ def compute_metrics():
         return jsonify({"error": "'formula' field required"}), 400
 
     formula = data["formula"]
-    result = eval(formula)
+    try:
+        result = safe_numeric_formula(formula)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify({
         "formula": formula,
@@ -78,8 +92,10 @@ def import_binary():
         return jsonify({"error": "'payload' field required (base64-encoded)"}), 400
 
     encoded = data["payload"]
-    raw = base64.b64decode(encoded)
-    imported = marshal.loads(raw)
+    try:
+        imported = parse_base64_json(encoded, 5 * 1024 * 1024)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify({
         "message": "Binary data imported",
@@ -122,15 +138,18 @@ def report_metrics():
     from models.database import ORDERS, USERS
 
     local_context = {
-        "orders": ORDERS,
-        "users": USERS,
+        "orders": list(ORDERS.values()),
+        "users": list(USERS.values()),
         "len": len,
         "sum": sum,
         "min": min,
         "max": max,
     }
 
-    result = eval(formula, {"__builtins__": __builtins__}, local_context)
+    try:
+        result = safe_eval_expression(formula, local_context)
+    except SecurityValidationError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify({
         "formula": formula,
