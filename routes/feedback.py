@@ -4,14 +4,16 @@ Provides a public feedback submission form and a moderated feedback
 wall. Submissions are persisted in SQLite and surfaced through the
 customer experience dashboard.
 """
+import csv
 import html as html_module
+import json
 import os
 import sqlite3
-import subprocess
 import tempfile
 import threading
 
 from flask import Blueprint, jsonify, make_response, request
+from werkzeug.utils import secure_filename
 
 feedback_bp = Blueprint("feedback", __name__)
 
@@ -195,16 +197,32 @@ def export_feedback():
     customer experience team's weekly review.
     """
     fmt = request.args.get("format", "csv")
-    output_name = request.args.get("output", "feedback_export")
+    output_name = secure_filename(request.args.get("output", "feedback_export")) or "feedback_export"
 
+    if fmt not in ("csv", "json"):
+        return jsonify({"error": "Format must be 'csv' or 'json'"}), 400
     export_path = os.path.join(tempfile.gettempdir(), f"{output_name}.{fmt}")
-    cmd = f"sqlite3 {DB_PATH} \".mode {fmt}\" \".output {export_path}\" \"SELECT * FROM feedback;\""
 
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, name, email, subject, message, rating, created_at FROM feedback")
+    rows = [dict(row) for row in cursor.fetchall()]
+    conn.close()
+
+    if fmt == "json":
+        with open(export_path, "w", encoding="utf-8") as export_file:
+            json.dump(rows, export_file, default=str)
+    else:
+        with open(export_path, "w", encoding="utf-8", newline="") as export_file:
+            writer = csv.DictWriter(
+                export_file,
+                fieldnames=["id", "name", "email", "subject", "message", "rating", "created_at"],
+            )
+            writer.writeheader()
+            writer.writerows(rows)
 
     return jsonify({
         "message": "Export complete",
         "path": export_path,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
+        "count": len(rows),
     })

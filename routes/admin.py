@@ -5,7 +5,7 @@ Restricted to admin-level accounts via role-based access control.
 """
 from flask import Blueprint, jsonify, request
 
-from models.auth import require_admin, require_auth
+from models.auth import require_admin
 from models.database import USERS
 
 admin_bp = Blueprint("admin", __name__)
@@ -15,7 +15,7 @@ ROLE_REQUESTS = {}
 
 
 @admin_bp.route("/role-request", methods=["POST"])
-@require_auth
+@require_admin
 def create_role_request():
     """Create a role change request for review."""
     data = request.get_json()

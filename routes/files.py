@@ -5,13 +5,15 @@ Uploads and archives are stored in configured working directories and
 processed for ingestion into the platform.
 """
 import base64
+import json
 import os
-import pickle
 import tempfile
 import zipfile
 
 from flask import Blueprint, jsonify, request
 from werkzeug.utils import secure_filename
+
+from models.auth import require_auth
 
 files_bp = Blueprint("files", __name__)
 
@@ -49,6 +51,7 @@ def _is_within_directory(directory, target):
 
 
 @files_bp.route("/download")
+@require_auth
 def download_file():
     """Download a file from the exports directory by name.
 
@@ -80,6 +83,7 @@ def download_file():
 
 
 @files_bp.route("/upload", methods=["POST"])
+@require_auth
 def upload_file():
     """Upload a file to the uploads directory.
 
@@ -130,6 +134,7 @@ def upload_file():
 
 
 @files_bp.route("/import", methods=["POST"])
+@require_auth
 def import_data():
     """Import structured data from partner integrations.
 
@@ -152,7 +157,7 @@ def import_data():
         }), 413
 
     try:
-        raw_data = base64.b64decode(encoded_data)
+        raw_data = base64.b64decode(encoded_data, validate=True)
     except Exception:
         return jsonify({"error": "Invalid base64 encoding"}), 400
 
@@ -161,11 +166,10 @@ def import_data():
             "error": f"Decoded payload exceeds maximum allowed size of {MAX_IMPORT_BYTES} bytes",
         }), 413
 
-    # Process the uploaded data
     try:
-        imported_objects = pickle.loads(raw_data)
-    except Exception as e:
-        return jsonify({"error": f"Deserialization failed: {str(e)}"}), 400
+        imported_objects = json.loads(raw_data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return jsonify({"error": "Decoded payload must be JSON"}), 400
 
     result_summary = str(imported_objects)[:500]
 
@@ -178,6 +182,7 @@ def import_data():
 
 
 @files_bp.route("/extract", methods=["POST"])
+@require_auth
 def extract_archive():
     """Process a batch upload of product images or documents.
 
@@ -216,11 +221,15 @@ def extract_archive():
 
             total_uncompressed = 0
             for info in members:
+                if info.is_dir():
+                    continue
+
                 # Reject symlinks and non-regular file types
                 external_attr = info.external_attr >> 16
-                if external_attr and (external_attr & 0o170000) == 0o120000:
+                file_type = external_attr & 0o170000
+                if file_type and file_type != 0o100000:
                     return jsonify({
-                        "error": f"Symbolic links are not permitted in archives: {info.filename}",
+                        "error": f"Only regular files are permitted in archives: {info.filename}",
                     }), 400
 
                 # Reject absolute paths and traversal sequences before resolving
@@ -235,6 +244,11 @@ def extract_archive():
                     return jsonify({
                         "error": f"Zip entry with path traversal detected: {info.filename}",
                     }), 400
+                ext = os.path.splitext(info.filename)[1].lower()
+                if ext not in ALLOWED_UPLOAD_EXTENSIONS - {".zip"}:
+                    return jsonify({
+                        "error": f"Archive entry type '{ext}' not allowed: {info.filename}",
+                    }), 400
 
                 # Compression bomb guard
                 total_uncompressed += info.file_size
@@ -247,8 +261,23 @@ def extract_archive():
                         "error": f"Suspicious compression ratio for entry: {info.filename}",
                     }), 400
 
-            zf.extractall(extract_dir)
-            extracted_files = zf.namelist()
+            extracted_files = []
+            for info in members:
+                if info.is_dir():
+                    continue
+                member_path = os.path.realpath(os.path.join(extract_dir, info.filename))
+                os.makedirs(os.path.dirname(member_path), exist_ok=True)
+                bytes_written = 0
+                with zf.open(info, "r") as source, open(member_path, "wb") as target:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        bytes_written += len(chunk)
+                        if bytes_written > MAX_UPLOAD_BYTES:
+                            return jsonify({"error": f"Archive entry too large: {info.filename}"}), 413
+                        target.write(chunk)
+                extracted_files.append(info.filename)
     except zipfile.BadZipFile:
         return jsonify({"error": "Invalid ZIP file"}), 400
     finally:

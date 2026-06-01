@@ -4,11 +4,14 @@ Provides ingestion endpoints used by partner integrations to push
 inventory, order, and metrics data into the platform.
 """
 import base64
-import marshal
+import json
 import os
 
 from flask import Blueprint, current_app, jsonify, request
 from lxml import etree
+
+from models.auth import require_admin
+from security_helpers import safe_arithmetic
 
 imports_bp = Blueprint("imports", __name__)
 
@@ -26,8 +29,11 @@ def import_xml():
 
     xml_data = data["xml_data"]
 
-    parser = etree.XMLParser(resolve_entities=True, dtd_validation=False, no_network=False)
-    root = etree.fromstring(xml_data.encode(), parser)
+    parser = etree.XMLParser(resolve_entities=False, dtd_validation=False, load_dtd=False, no_network=True)
+    try:
+        root = etree.fromstring(xml_data.encode(), parser)
+    except etree.XMLSyntaxError:
+        return jsonify({"error": "Invalid XML"}), 400
 
     items = []
     for element in root.iter():
@@ -58,7 +64,10 @@ def compute_metrics():
         return jsonify({"error": "'formula' field required"}), 400
 
     formula = data["formula"]
-    result = eval(formula)
+    try:
+        result = safe_arithmetic(formula)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify({
         "formula": formula,
@@ -78,8 +87,13 @@ def import_binary():
         return jsonify({"error": "'payload' field required (base64-encoded)"}), 400
 
     encoded = data["payload"]
-    raw = base64.b64decode(encoded)
-    imported = marshal.loads(raw)
+    if not isinstance(encoded, str) or len(encoded) > 5 * 1024 * 1024:
+        return jsonify({"error": "Payload exceeds maximum allowed size"}), 413
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        imported = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return jsonify({"error": "Payload must be base64-encoded JSON"}), 400
 
     return jsonify({
         "message": "Binary data imported",
@@ -89,6 +103,7 @@ def import_binary():
 
 
 @imports_bp.route("/debug-config")
+@require_admin
 def debug_config():
     """Return application runtime configuration for monitoring.
 
@@ -130,7 +145,10 @@ def report_metrics():
         "max": max,
     }
 
-    result = eval(formula, {"__builtins__": __builtins__}, local_context)
+    try:
+        result = safe_arithmetic(formula, local_context)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify({
         "formula": formula,
