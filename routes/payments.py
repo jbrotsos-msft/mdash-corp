@@ -9,6 +9,7 @@ from flask import Blueprint, jsonify, request
 
 from models.auth import require_auth
 from models.database import ORDERS
+from models.order import normalize_order_items
 
 payments_bp = Blueprint("payments", __name__)
 
@@ -36,20 +37,17 @@ def checkout():
         return jsonify({"error": "Items required"}), 400
 
     items = data["items"]
+    try:
+        normalized_items = normalize_order_items(items)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     total = 0.0
     line_items = []
-
-    for item in items:
-        name = item.get("item")
-        qty = item.get("qty")
-        price = item.get("price")
-
-        if not name or qty is None or price is None:
-            return jsonify({"error": "Each item needs 'item', 'qty', and 'price'"}), 400
-
-        if not isinstance(qty, (int, float)):
-            return jsonify({"error": "Quantity must be a number"}), 400
-
+    for item in normalized_items:
+        name = item["item"]
+        qty = item["qty"]
+        price = item["price"]
         line_total = round(price * qty, 2)
         total += line_total
         line_items.append({"item": name, "qty": qty, "price": price, "line_total": line_total})
@@ -81,6 +79,8 @@ def refund_order():
 
     order = ORDERS.get(ref)
     if not order:
+        return jsonify({"error": "Order not found"}), 404
+    if order["username"] != request.current_user:
         return jsonify({"error": "Order not found"}), 404
 
     if order["status"] != "confirmed":

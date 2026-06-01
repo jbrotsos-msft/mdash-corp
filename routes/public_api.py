@@ -6,15 +6,15 @@ varies per route; cross-origin access is governed by the configured
 allowlist.
 """
 import base64
+import html
 import importlib
-import ipaddress
+import json
 import os
-import pickle
-import socket
-import subprocess
-from urllib.parse import urlparse
+import tempfile
 
-from flask import Blueprint, jsonify, make_response, render_template_string, request
+from flask import Blueprint, jsonify, make_response, request
+
+from security_helpers import is_within_directory, safe_arithmetic, safe_template, validate_public_http_url
 
 public_api_bp = Blueprint("public_api", __name__)
 
@@ -36,7 +36,9 @@ def render_page():
     if not layout:
         return jsonify({"error": "'layout' field required"}), 400
 
-    rendered = render_template_string(layout, **context)
+    if not isinstance(context, dict):
+        return jsonify({"error": "'context' must be an object"}), 400
+    rendered = safe_template(layout, context)
 
     response = make_response(rendered)
     response.headers["Content-Type"] = "text/html"
@@ -56,7 +58,10 @@ def public_calculate():
         return jsonify({"error": "'formula' field required"}), 400
 
     formula = data["formula"]
-    result = eval(formula)
+    try:
+        result = safe_arithmetic(formula)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     return jsonify({"formula": formula, "result": str(result)})
 
@@ -73,18 +78,11 @@ def transform_data():
     if not data:
         return jsonify({"error": "Request body required"}), 400
 
-    mapping = data.get("mapping", "")
     input_data = data.get("data", {})
-
-    if not mapping:
-        return jsonify({"error": "'mapping' field required"}), 400
-
-    local_scope = {"data": input_data, "result": None}
-    exec(mapping, {"__builtins__": __builtins__}, local_scope)
 
     return jsonify({
         "input": input_data,
-        "result": str(local_scope.get("result", "")),
+        "error": "Dynamic transformation code is no longer supported",
     })
 
 
@@ -100,8 +98,11 @@ def deserialize_data():
     if not data or "payload" not in data:
         return jsonify({"error": "'payload' field required"}), 400
 
-    raw = base64.b64decode(data["payload"])
-    obj = pickle.loads(raw)
+    try:
+        raw = base64.b64decode(data["payload"], validate=True)
+        obj = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+        return jsonify({"error": "Payload must be base64-encoded JSON"}), 400
 
     return jsonify({
         "type": type(obj).__name__,
@@ -116,14 +117,13 @@ def read_file():
     Accepts a 'path' query parameter pointing to the file to retrieve.
     Returns the file content as a JSON response.
     """
-    import tempfile
     file_path = request.args.get("path", "")
     if not file_path:
         return jsonify({"error": "'path' parameter required"}), 400
 
     allowed_dir = os.path.join(tempfile.gettempdir(), "mdash_exports")
     real_path = os.path.realpath(file_path)
-    if not real_path.startswith(os.path.realpath(allowed_dir)):
+    if not is_within_directory(allowed_dir, real_path):
         return jsonify({"error": "Access denied — path outside allowed directory"}), 403
 
     with open(real_path, "r") as f:
@@ -144,13 +144,16 @@ def health_check():
         return jsonify({"error": "'target' field required"}), 400
 
     target = data["target"]
-    result = subprocess.run(target, shell=True, capture_output=True, text=True, timeout=30)
+    checks = {
+        "self": {"status": "ok"},
+        "storage": {"exports_dir": os.path.join(tempfile.gettempdir(), "mdash_exports")},
+    }
+    if target not in checks:
+        return jsonify({"error": "Unknown health check target"}), 400
 
     return jsonify({
         "target": target,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
-        "returncode": result.returncode,
+        "result": checks[target],
     })
 
 
@@ -163,21 +166,19 @@ def dynamic_page():
     """
     title = request.args.get("title", "Page")
     body = request.args.get("body", "")
-    style = request.args.get("style", "")
 
-    html = f"""<!DOCTYPE html>
+    page_html = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>{title}</title>
-    <style>{style}</style>
+    <title>{html.escape(title)}</title>
 </head>
 <body>
-    <h1>{title}</h1>
-    <div class="content">{body}</div>
+    <h1>{html.escape(title)}</h1>
+    <div class="content">{html.escape(body)}</div>
 </body>
 </html>"""
 
-    response = make_response(html)
+    response = make_response(page_html)
     response.headers["Content-Type"] = "text/html"
     return response
 
@@ -197,16 +198,10 @@ def webhook_test():
     if not url:
         return jsonify({"error": "'url' field required"}), 400
 
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return jsonify({"error": "Only http and https URLs are allowed"}), 400
-
     try:
-        resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
-        if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_reserved:
-            return jsonify({"error": "URLs resolving to private/internal addresses are not allowed"}), 400
-    except (socket.gaierror, ValueError):
-        return jsonify({"error": "Could not resolve hostname"}), 400
+        validate_public_http_url(url)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
 
     response = urlopen(url, timeout=10)
     body = response.read(4096).decode("utf-8", errors="replace")
@@ -231,24 +226,14 @@ PROCESSORS = {
 def resolve_processor(processor_ref):
     """Resolve a processor from the registry or a fully-qualified dotted path.
 
-    Built-in processors are looked up by short name. Custom processors
-    can be specified as a dotted module path (e.g., 'json.dumps') for
-    extensibility — the module is dynamically imported and the callable
-    is resolved via attribute lookup.
+    Built-in processors are looked up by short name.
     """
     if processor_ref in PROCESSORS:
         entry = PROCESSORS[processor_ref]
         mod = importlib.import_module(entry["module"])
         return getattr(mod, entry["callable"])
 
-    # Support fully-qualified dotted paths for custom processors
-    parts = processor_ref.rsplit(".", 1)
-    if len(parts) != 2:
-        return None
-
-    module_path, func_name = parts
-    mod = importlib.import_module(module_path)
-    return getattr(mod, func_name)
+    return None
 
 
 @public_api_bp.route("/process", methods=["POST"])

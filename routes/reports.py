@@ -3,14 +3,18 @@
 Provides report templates, custom report rendering, and data export
 endpoints used by the reporting dashboard and external BI integrations.
 """
+import csv
 import json
 from datetime import datetime
+from io import StringIO
 
 import yaml
 from flask import Blueprint, jsonify, make_response, request
+from werkzeug.utils import secure_filename
 
-from models.auth import require_auth
+from models.auth import require_admin, require_auth
 from models.database import ORDERS, USERS
+from security_helpers import safe_header_value, safe_template
 
 reports_bp = Blueprint("reports", __name__)
 
@@ -19,12 +23,12 @@ reports_bp = Blueprint("reports", __name__)
 REPORT_TEMPLATES = {
     "sales_summary": {
         "name": "Sales Summary",
-        "format_string": "Sales Report for {period}: Total orders: {order_count}, Revenue: ${revenue:.2f}",
+        "format_string": "Sales Report for ${period}: Total orders: ${order_count}, Revenue: $${revenue}",
         "fields": ["period", "order_count", "revenue"],
     },
     "user_activity": {
         "name": "User Activity",
-        "format_string": "User {username} — Orders: {order_count}, Last active: {last_active}",
+        "format_string": "User ${username} — Orders: ${order_count}, Last active: ${last_active}",
         "fields": ["username", "order_count", "last_active"],
     },
 }
@@ -53,9 +57,9 @@ def generate_report():
         return jsonify({"error": "Template not found"}), 404
 
     try:
-        rendered = template["format_string"].format_map(values)
-    except (KeyError, IndexError) as e:
-        return jsonify({"error": f"Missing template variable: {str(e)}"}), 400
+        rendered = safe_template(template["format_string"], values)
+    except ValueError as e:
+        return jsonify({"error": f"Template error: {str(e)}"}), 400
 
     return jsonify({
         "report": rendered,
@@ -65,6 +69,7 @@ def generate_report():
 
 
 @reports_bp.route("/custom", methods=["POST"])
+@require_auth
 def custom_report():
     """Generate a custom-formatted report for the BI dashboard.
 
@@ -91,14 +96,12 @@ def custom_report():
         "user_count": user_count,
         "generated_at": datetime.utcnow().isoformat(),
         "app_name": "MDASH Store",
-        "orders": ORDERS,
-        "users": USERS,
     }
 
     # Render the report with current order and user data as context
     try:
-        rendered = report_layout.format_map(context)
-    except (KeyError, AttributeError, IndexError) as e:
+        rendered = safe_template(report_layout, context)
+    except ValueError as e:
         return jsonify({"error": f"Format error: {str(e)}"}), 400
 
     return jsonify({
@@ -115,7 +118,7 @@ def export_report():
     Accepts a 'filename' parameter to set the download name and a 'format'
     parameter ('json' or 'csv'). Returns the data with appropriate headers.
     """
-    filename = request.args.get("filename", "report")
+    filename = secure_filename(request.args.get("filename", "report")) or "report"
     fmt = request.args.get("format", "json")
 
     if fmt not in ("json", "csv"):
@@ -128,10 +131,12 @@ def export_report():
         content = json.dumps(orders_list, indent=2, default=str)
         content_type = "application/json"
     else:
-        lines = ["ref,username,total,status,created_at"]
+        output = StringIO()
+        writer = csv.writer(output)
+        writer.writerow(["ref", "username", "total", "status", "created_at"])
         for o in orders_list:
-            lines.append(f"{o['ref']},{o['username']},{o['total']},{o['status']},{o['created_at']}")
-        content = "\n".join(lines)
+            writer.writerow([o["ref"], o["username"], o["total"], o["status"], o["created_at"]])
+        content = output.getvalue()
         content_type = "text/csv"
 
     response = make_response(content)
@@ -140,13 +145,14 @@ def export_report():
     # Filename placed directly into the Content-Disposition header
     response.headers["Content-Disposition"] = f'attachment; filename="{filename}.{fmt}"'
 
-    report_title = request.args.get("title", "Order Report")
+    report_title = safe_header_value(request.args.get("title", "Order Report"), "Order Report")
     response.headers["X-Report-Title"] = report_title
 
     return response
 
 
 @reports_bp.route("/template-config", methods=["POST"])
+@require_admin
 def configure_template():
     """Configure a report template from structured input.
 
@@ -165,7 +171,7 @@ def configure_template():
         return jsonify({"error": "'yaml_config' and 'template_id' required"}), 400
 
     try:
-        config = yaml.unsafe_load(yaml_config)
+        config = yaml.safe_load(yaml_config)
     except yaml.YAMLError as e:
         return jsonify({"error": f"Invalid YAML: {str(e)}"}), 400
 
@@ -177,7 +183,14 @@ def configure_template():
         if field not in config:
             return jsonify({"error": f"Missing required field: {field}"}), 400
 
-    REPORT_TEMPLATES[template_id] = config
+    if template_id in REPORT_TEMPLATES:
+        return jsonify({"error": "Built-in templates cannot be overwritten"}), 400
+
+    REPORT_TEMPLATES[template_id] = {
+        "name": str(config["name"]),
+        "format_string": str(config["format_string"]),
+        "fields": config.get("fields", []),
+    }
 
     return jsonify({
         "message": "Template configured",
