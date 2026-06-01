@@ -35,25 +35,28 @@ def test_login_with_invalid_credentials_rejected(client):
     assert resp.status_code in {401, 403}
 
 
-def test_admin_can_request_and_approve_role_change(client, admin_token):
-    headers = {"Authorization": f"Bearer {admin_token}"}
+def test_admin_can_request_and_approve_role_change(client, admin_token, user_token):
+    """The four-eyes workflow: a user (or admin) creates a role-change
+    request and a *different* admin approves and applies it."""
+    user_headers = {"Authorization": f"Bearer {user_token}"}
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
 
     req = client.post(
         "/api/admin/role-request",
-        headers=headers,
+        headers=user_headers,
         json={"username": "alice.chen", "new_role": "admin"},
     )
     assert req.status_code == 201
 
     approve = client.post(
         "/api/admin/role-request/alice.chen/approve",
-        headers=headers,
+        headers=admin_headers,
     )
     assert approve.status_code == 200
 
     apply_resp = client.post(
         "/api/admin/role",
-        headers=headers,
+        headers=admin_headers,
         json={"username": "alice.chen", "new_role": "admin"},
     )
     assert apply_resp.status_code == 200

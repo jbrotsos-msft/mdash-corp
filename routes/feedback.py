@@ -4,14 +4,18 @@ Provides a public feedback submission form and a moderated feedback
 wall. Submissions are persisted in SQLite and surfaced through the
 customer experience dashboard.
 """
+import csv
 import html as html_module
+import json
 import os
+import re
 import sqlite3
-import subprocess
 import tempfile
 import threading
 
 from flask import Blueprint, jsonify, make_response, request
+
+from models.auth import require_auth
 
 feedback_bp = Blueprint("feedback", __name__)
 
@@ -22,6 +26,8 @@ DB_PATH = os.environ.get(
 
 _init_lock = threading.Lock()
 _initialized = False
+
+_SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 def _ensure_initialized():
@@ -74,8 +80,9 @@ def _init_schema():
 
 
 @feedback_bp.route("/submit", methods=["POST"])
+@require_auth
 def submit_feedback():
-    """Submit public feedback. Stores the submission in the database
+    """Submit feedback. Stores the submission in the database
     and returns the entry rendered as an HTML confirmation page.
     """
     data = request.get_json()
@@ -132,6 +139,7 @@ def submit_feedback():
 
 
 @feedback_bp.route("/wall")
+@require_auth
 def feedback_wall():
     """Display all feedback entries as an HTML page.
     Accepts optional 'search' parameter to filter feedback.
@@ -188,23 +196,49 @@ def feedback_wall():
 
 
 @feedback_bp.route("/export")
+@require_auth
 def export_feedback():
     """Export customer feedback data for analytics.
 
     Generates a report file from the feedback database for the
     customer experience team's weekly review.
     """
-    fmt = request.args.get("format", "csv")
+    fmt = request.args.get("format", "csv").lower()
     output_name = request.args.get("output", "feedback_export")
 
-    export_path = os.path.join(tempfile.gettempdir(), f"{output_name}.{fmt}")
-    cmd = f"sqlite3 {DB_PATH} \".mode {fmt}\" \".output {export_path}\" \"SELECT * FROM feedback;\""
+    if fmt not in {"csv", "json"}:
+        return jsonify({"error": "unsupported format"}), 400
 
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    if not _SAFE_NAME_RE.fullmatch(output_name):
+        return jsonify({"error": "invalid output name"}), 400
+
+    safe_output_name = os.path.basename(output_name) or "feedback_export"
+    export_path = os.path.join(
+        tempfile.gettempdir(), f"{safe_output_name}.{fmt}"
+    )
+
+    _ensure_initialized()
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("SELECT * FROM feedback").fetchall()
+        if fmt == "csv":
+            with open(export_path, "w", newline="", encoding="utf-8") as fh:
+                writer = csv.writer(fh)
+                if rows:
+                    headers = rows[0].keys()
+                    writer.writerow(headers)
+                    for row in rows:
+                        writer.writerow([row[h] for h in headers])
+                else:
+                    writer.writerow(["id", "name", "email", "subject", "message", "rating", "created_at"])
+        else:
+            with open(export_path, "w", encoding="utf-8") as fh:
+                json.dump([dict(row) for row in rows], fh, default=str)
+    finally:
+        conn.close()
 
     return jsonify({
         "message": "Export complete",
         "path": export_path,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
     })

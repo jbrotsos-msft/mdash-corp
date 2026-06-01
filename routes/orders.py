@@ -25,10 +25,14 @@ def place_order():
         return jsonify({"error": "At least one item required"}), 400
 
     for item in items:
-        if not all(k in item for k in ("item", "qty", "price")):
+        if not isinstance(item, dict) or not all(k in item for k in ("item", "qty", "price")):
             return jsonify({"error": "Each item needs 'item', 'qty', and 'price'"}), 400
 
-    order = create_order(request.current_user, items)
+    try:
+        order = create_order(request.current_user, items)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     return jsonify({"message": "Order placed", "order": order}), 201
 
 
@@ -47,9 +51,19 @@ def get_order(ref):
 
     Requires authentication. Returns full order details including
     shipping address and payment summary for fulfillment purposes.
+    Callers may only access their own orders unless they hold the
+    admin role.
     """
     order = get_order_by_ref(ref)
     if order is None:
+        return jsonify({"error": "Order not found"}), 404
+
+    # Return the same not-found response when the caller is not the
+    # owner so that order references cannot be enumerated.
+    if (
+        order["username"] != request.current_user
+        and getattr(request, "current_role", None) != "admin"
+    ):
         return jsonify({"error": "Order not found"}), 404
 
     # Enrich with user details for fulfillment display

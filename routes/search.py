@@ -3,12 +3,15 @@
 Provides product and review search backed by SQLite, plus a layout
 preview endpoint used by the admin's search card editor.
 """
+import html
 import os
 import sqlite3
 import tempfile
 import threading
 
-from flask import Blueprint, jsonify, render_template_string, request
+from flask import Blueprint, jsonify, request
+
+from models.auth import require_auth
 
 search_bp = Blueprint("search", __name__)
 
@@ -19,6 +22,26 @@ DB_PATH = os.environ.get(
 
 _init_lock = threading.Lock()
 _initialized = False
+
+# Server-side allowlist of card layouts. Callers select a layout by its
+# identifier instead of submitting a raw template string, which
+# eliminates the server-side template injection class entirely.
+_CARD_LAYOUTS = {
+    "compact": (
+        "<div class=\"card compact\">"
+        "<strong>{name}</strong> — ${price:.2f}"
+        "</div>"
+    ),
+    "detailed": (
+        "<div class=\"card detailed\">"
+        "<h3>{name}</h3>"
+        "<p>{description}</p>"
+        "<p>Category: {category}</p>"
+        "<p>Price: ${price:.2f}</p>"
+        "</div>"
+    ),
+    "minimal": "<span class=\"card minimal\">{name}</span>",
+}
 
 
 def _ensure_initialized():
@@ -143,25 +166,38 @@ def search_reviews():
 
 
 @search_bp.route("/preview", methods=["POST"])
+@require_auth
 def preview_search_result():
     """Preview a search result card layout.
 
-    Accepts a layout configuration and product ID. Returns
-    the rendered card for the admin's layout editor.
+    Accepts an allowlisted ``layout_id`` (compact, detailed, minimal)
+    and a product ID. Product values are HTML-escaped before being
+    substituted, and only the pre-defined layouts are rendered, so
+    callers cannot inject template syntax or markup.
     """
     data = request.get_json()
     if not data:
         return jsonify({"error": "Request body required"}), 400
 
-    layout = data.get("layout")
+    layout_id = data.get("layout_id") or data.get("layout")
     product_id = data.get("product_id")
 
-    if not layout or not product_id:
-        return jsonify({"error": "'layout' and 'product_id' required"}), 400
+    if not layout_id or not product_id:
+        return jsonify({"error": "'layout_id' and 'product_id' required"}), 400
+
+    layout = _CARD_LAYOUTS.get(layout_id)
+    if layout is None:
+        return jsonify({
+            "error": "Unknown layout_id",
+            "allowed": sorted(_CARD_LAYOUTS),
+        }), 400
 
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute("SELECT id, name, description, price, category FROM products WHERE id = ?", (product_id,))
+    cursor.execute(
+        "SELECT id, name, description, price, category FROM products WHERE id = ?",
+        (product_id,),
+    )
     row = cursor.fetchone()
     conn.close()
 
@@ -169,11 +205,16 @@ def preview_search_result():
         return jsonify({"error": "Product not found"}), 404
 
     product = dict(row)
+    safe_product = {
+        "name": html.escape(str(product.get("name", ""))),
+        "description": html.escape(str(product.get("description", ""))),
+        "category": html.escape(str(product.get("category", ""))),
+        "price": float(product.get("price") or 0.0),
+    }
 
-    # Render the product card with the provided layout
     try:
-        rendered = render_template_string(layout, product=product)
-    except Exception as e:
+        rendered = layout.format(**safe_product)
+    except (KeyError, ValueError) as e:
         return jsonify({"error": f"Template rendering failed: {str(e)}"}), 400
 
     return jsonify({"rendered": rendered, "product_id": product_id})
