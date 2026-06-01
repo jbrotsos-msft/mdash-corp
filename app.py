@@ -101,6 +101,9 @@ def _register_error_handlers(app: Flask) -> None:
 
 def create_app():
     app = Flask(__name__)
+    # Bound the size of incoming request bodies so handlers that decode
+    # base64 / binary payloads cannot be forced to allocate huge buffers.
+    app.config["MAX_CONTENT_LENGTH"] = 6 * 1024 * 1024
     _configure_logging()
     _configure_observability(app)
     _register_error_handlers(app)
@@ -134,6 +137,11 @@ def create_app():
         the request ID for downstream correlation."""
         allowed_origins = os.environ.get("CORS_ALLOWED_ORIGINS", "").split(",")
         allowed_origins = {o.strip() for o in allowed_origins if o.strip()}
+        credentialed_origins = {
+            o.strip()
+            for o in os.environ.get("CORS_ALLOW_CREDENTIALS_ORIGINS", "").split(",")
+            if o.strip()
+        }
         origin = request.headers.get("Origin", "").strip()
 
         # Always advertise that the response varies based on Origin so caches
@@ -146,7 +154,10 @@ def create_app():
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
             response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-            response.headers["Access-Control-Allow-Credentials"] = "true"
+            # Only advertise credentialed access for origins that the
+            # operator has explicitly opted in via a separate allowlist.
+            if origin in credentialed_origins:
+                response.headers["Access-Control-Allow-Credentials"] = "true"
 
         rid = getattr(request, "request_id", None)
         if rid:

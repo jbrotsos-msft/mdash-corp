@@ -20,14 +20,15 @@ ORDER_COUNTER = {"value": 1000}
 
 def seed_data():
     """Populate the database with initial data."""
-    import hashlib
     import os
     import secrets
+
+    from werkzeug.security import generate_password_hash
 
     def get_password_hash(env_var):
         """Read password from env var or generate a random one."""
         password = os.environ.get(env_var, secrets.token_urlsafe(32))
-        return hashlib.sha256(password.encode()).hexdigest()
+        return generate_password_hash(password, method="pbkdf2:sha256:600000")
 
     initial_users = [
         {

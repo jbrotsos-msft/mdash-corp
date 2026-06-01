@@ -4,7 +4,9 @@ Provides report templates, custom report rendering, and data export
 endpoints used by the reporting dashboard and external BI integrations.
 """
 import json
+import re
 from datetime import datetime
+from urllib.parse import quote
 
 import yaml
 from flask import Blueprint, jsonify, make_response, request
@@ -28,6 +30,26 @@ REPORT_TEMPLATES = {
         "fields": ["username", "order_count", "last_active"],
     },
 }
+
+# Reject any format-string placeholder that uses attribute access (``.``),
+# subscript access (``[]``), positional indexing, or implicit numbering.
+# Only ``{name}`` and ``{name:format_spec}`` with a bare identifier are
+# permitted, which prevents traversal into Python object internals via the
+# ``str.format`` machinery (e.g. ``{x.__class__.__init__.__globals__}``).
+_FORMAT_PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")
+_SAFE_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?::[^{}]*)?$")
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _validate_format_string(fmt):
+    """Return True only if every placeholder in ``fmt`` is a bare name."""
+    if not isinstance(fmt, str):
+        return False
+    for match in _FORMAT_PLACEHOLDER_RE.finditer(fmt):
+        body = match.group(1)
+        if not _SAFE_FIELD_RE.match(body):
+            return False
+    return True
 
 
 @reports_bp.route("/generate", methods=["POST"])
@@ -65,6 +87,7 @@ def generate_report():
 
 
 @reports_bp.route("/custom", methods=["POST"])
+@require_auth
 def custom_report():
     """Generate a custom-formatted report for the BI dashboard.
 
@@ -80,7 +103,15 @@ def custom_report():
     if not report_layout:
         return jsonify({"error": "'layout' required"}), 400
 
-    # Build context with order summary data
+    if not _validate_format_string(report_layout):
+        return jsonify({
+            "error": "Layout placeholders must be bare names (e.g. {total_orders})",
+        }), 400
+
+    # Build context with order summary data. Object references such as
+    # ``ORDERS`` and ``USERS`` are intentionally excluded so that even
+    # if a placeholder slips through, it cannot pivot into Python
+    # internals via attribute access.
     total_orders = len(ORDERS)
     total_revenue = sum(o.get("total", 0) for o in ORDERS.values())
     user_count = len(USERS)
@@ -91,11 +122,8 @@ def custom_report():
         "user_count": user_count,
         "generated_at": datetime.utcnow().isoformat(),
         "app_name": "MDASH Store",
-        "orders": ORDERS,
-        "users": USERS,
     }
 
-    # Render the report with current order and user data as context
     try:
         rendered = report_layout.format_map(context)
     except (KeyError, AttributeError, IndexError) as e:
@@ -114,6 +142,7 @@ def export_report():
 
     Accepts a 'filename' parameter to set the download name and a 'format'
     parameter ('json' or 'csv'). Returns the data with appropriate headers.
+    Non-admin callers receive only their own orders.
     """
     filename = request.args.get("filename", "report")
     fmt = request.args.get("format", "json")
@@ -121,8 +150,17 @@ def export_report():
     if fmt not in ("json", "csv"):
         return jsonify({"error": "Format must be 'json' or 'csv'"}), 400
 
-    # Build report data
-    orders_list = list(ORDERS.values())
+    if not _SAFE_FILENAME_RE.match(filename or ""):
+        return jsonify({"error": "Invalid filename"}), 400
+
+    # Filter to the caller's own orders unless they are an admin.
+    if getattr(request, "current_role", None) == "admin":
+        orders_list = list(ORDERS.values())
+    else:
+        orders_list = [
+            o for o in ORDERS.values()
+            if o.get("username") == request.current_user
+        ]
 
     if fmt == "json":
         content = json.dumps(orders_list, indent=2, default=str)
@@ -137,23 +175,28 @@ def export_report():
     response = make_response(content)
     response.headers["Content-Type"] = content_type
 
-    # Filename placed directly into the Content-Disposition header
-    response.headers["Content-Disposition"] = f'attachment; filename="{filename}.{fmt}"'
+    safe_filename = quote(f"{filename}.{fmt}")
+    response.headers["Content-Disposition"] = f'attachment; filename="{safe_filename}"'
 
     report_title = request.args.get("title", "Order Report")
-    response.headers["X-Report-Title"] = report_title
+    response.headers["X-Report-Title"] = report_title.replace("\r", "").replace("\n", "")
 
     return response
 
 
 @reports_bp.route("/template-config", methods=["POST"])
+@require_auth
 def configure_template():
     """Configure a report template from structured input.
 
     Accepts a configuration payload defining template properties
     (name, format_string, fields, styling). The parsed config
     is stored as a new report template for the BI dashboard.
+    Only admins may add or replace templates.
     """
+    if getattr(request, "current_role", None) != "admin":
+        return jsonify({"error": "Admin role required"}), 403
+
     data = request.get_json()
     if not data:
         return jsonify({"error": "Request body required"}), 400
@@ -165,7 +208,9 @@ def configure_template():
         return jsonify({"error": "'yaml_config' and 'template_id' required"}), 400
 
     try:
-        config = yaml.unsafe_load(yaml_config)
+        # ``safe_load`` rejects arbitrary tag handlers and Python object
+        # instantiation, which the previous ``unsafe_load`` permitted.
+        config = yaml.safe_load(yaml_config)
     except yaml.YAMLError as e:
         return jsonify({"error": f"Invalid YAML: {str(e)}"}), 400
 
@@ -176,6 +221,11 @@ def configure_template():
     for field in required:
         if field not in config:
             return jsonify({"error": f"Missing required field: {field}"}), 400
+
+    if not _validate_format_string(config["format_string"]):
+        return jsonify({
+            "error": "format_string placeholders must be bare names",
+        }), 400
 
     REPORT_TEMPLATES[template_id] = config
 

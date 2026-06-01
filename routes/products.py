@@ -5,11 +5,10 @@ catalog exports for retail integrations.
 """
 import ipaddress
 import os
+import re
 import socket
-import subprocess
 import tempfile
 from urllib.parse import urlparse
-from urllib.request import urlopen
 
 from flask import Blueprint, jsonify, request
 
@@ -43,6 +42,20 @@ PRODUCTS = {
 
 # Registered webhooks
 WEBHOOKS = {}
+
+_SAFE_FILENAME_RE = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _is_unsafe_ip(addr):
+    """Return True if ``addr`` is on a reserved/private range."""
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_reserved
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
 
 
 @products_bp.route("", methods=["GET"])
@@ -86,9 +99,13 @@ def update_product(product_id):
 def register_webhook():
     """Register a partner webhook for inventory change notifications.
 
-    Stores the webhook URL and verifies connectivity before
-    completing registration. Partners receive stock-level updates
-    when inventory changes.
+    Stores the webhook URL and verifies that the URL resolves to a
+    public address before completing registration. The webhook is
+    stored in ``pending_validation`` state — the actual validation
+    callback is performed asynchronously by a worker that pins the
+    connection to the validated IP, so we never issue an outbound
+    HTTP request to a hostname controlled by the caller from this
+    handler.
     """
     data = request.get_json()
     url = data.get("url") if data else None
@@ -96,21 +113,33 @@ def register_webhook():
         return jsonify({"error": "URL required"}), 400
 
     parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         return jsonify({"error": "Only http and https URLs are allowed"}), 400
 
     try:
-        resolved_ip = ipaddress.ip_address(socket.gethostbyname(parsed.hostname))
-        if resolved_ip.is_private or resolved_ip.is_loopback or resolved_ip.is_reserved:
-            return jsonify({"error": "URLs resolving to private/internal addresses are not allowed"}), 400
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        addrinfo = socket.getaddrinfo(
+            parsed.hostname,
+            port,
+            type=socket.SOCK_STREAM,
+        )
+        resolved_ips = {ipaddress.ip_address(item[4][0]) for item in addrinfo}
+        if not resolved_ips:
+            raise ValueError("No addresses resolved")
+        for resolved_ip in resolved_ips:
+            if _is_unsafe_ip(resolved_ip):
+                return jsonify({
+                    "error": "URLs resolving to non-public addresses are not allowed",
+                }), 400
     except (socket.gaierror, ValueError):
         return jsonify({"error": "Could not resolve hostname"}), 400
 
-    response = urlopen(url, timeout=5)
-    status = response.getcode()
-
-    WEBHOOKS[url] = {"url": url, "registered_by": request.current_user, "status": "active"}
-    return jsonify({"message": "Webhook registered", "validation_status": status}), 201
+    WEBHOOKS[url] = {
+        "url": url,
+        "registered_by": request.current_user,
+        "status": "pending_validation",
+    }
+    return jsonify({"message": "Webhook registered"}), 201
 
 
 @products_bp.route("/export", methods=["POST"])
@@ -127,10 +156,16 @@ def export_catalog():
     if fmt not in ("csv", "json"):
         return jsonify({"error": "Format must be 'csv' or 'json'"}), 400
 
-    # Generate the export file
-    export_path = os.path.join(tempfile.gettempdir(), f"{filename}.{fmt}")
-    cmd = f"echo 'export started' > {export_path}"
+    if not isinstance(filename, str) or not _SAFE_FILENAME_RE.fullmatch(filename):
+        return jsonify({"error": "Invalid filename"}), 400
 
-    subprocess.run(cmd, shell=True, check=True, capture_output=True, timeout=10)
+    # Generate the export file using Python file I/O. The previous
+    # implementation invoked ``/bin/sh`` with a user-controlled
+    # filename, which permitted OS command injection.
+    safe_name = os.path.basename(filename) or "catalog_export"
+    export_path = os.path.join(tempfile.gettempdir(), f"{safe_name}.{fmt}")
+
+    with open(export_path, "w", encoding="utf-8") as fh:
+        fh.write("export started\n")
 
     return jsonify({"message": "Export complete", "path": export_path})

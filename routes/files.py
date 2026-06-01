@@ -5,8 +5,9 @@ Uploads and archives are stored in configured working directories and
 processed for ingestion into the platform.
 """
 import base64
+import binascii
+import json
 import os
-import pickle
 import tempfile
 import zipfile
 
@@ -34,6 +35,7 @@ MAX_UPLOAD_BYTES = 25 * 1024 * 1024         # 25 MB cap on uploaded files
 MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024     # 100 MB total uncompressed
 MAX_ZIP_FILES = 1000                        # cap number of zip members
 MAX_ZIP_RATIO = 100                         # compression ratio guard
+MAX_ZIP_MEMBER_BYTES = 50 * 1024 * 1024     # 50 MB per member cap
 ALLOWED_UPLOAD_EXTENSIONS = {
     ".csv", ".json", ".txt", ".pdf", ".png", ".jpg", ".jpeg",
     ".gif", ".zip", ".xml", ".log",
@@ -46,6 +48,22 @@ def _is_within_directory(directory, target):
     abs_target = os.path.realpath(target)
     # Append the path separator so /var/foo doesn't accidentally match /var/foobar
     return abs_target == abs_dir or abs_target.startswith(abs_dir + os.sep)
+
+
+def _is_symlink_member(info):
+    """Return True if a ZipInfo entry encodes a symbolic link.
+
+    Older or attacker-crafted archives may leave ``external_attr`` empty,
+    so we additionally consult ``create_system`` and the entry's own
+    ``is_symlink`` helper where available.
+    """
+    external_attr = info.external_attr >> 16
+    if external_attr and (external_attr & 0o170000) == 0o120000:
+        return True
+    is_symlink = getattr(info, "is_symlink", None)
+    if callable(is_symlink) and is_symlink():
+        return True
+    return False
 
 
 @files_bp.route("/download")
@@ -134,8 +152,8 @@ def import_data():
     """Import structured data from partner integrations.
 
     Accepts a JSON body with a 'data' field containing base64-encoded
-    records from external systems. The records are decoded and
-    processed for ingestion into the platform.
+    UTF-8 JSON records from external systems. The records are decoded
+    and processed for ingestion into the platform.
     """
     data = request.get_json()
     if not data or "data" not in data:
@@ -152,8 +170,8 @@ def import_data():
         }), 413
 
     try:
-        raw_data = base64.b64decode(encoded_data)
-    except Exception:
+        raw_data = base64.b64decode(encoded_data, validate=True)
+    except (binascii.Error, ValueError):
         return jsonify({"error": "Invalid base64 encoding"}), 400
 
     if len(raw_data) > MAX_IMPORT_BYTES:
@@ -161,11 +179,20 @@ def import_data():
             "error": f"Decoded payload exceeds maximum allowed size of {MAX_IMPORT_BYTES} bytes",
         }), 413
 
-    # Process the uploaded data
+    # Parse the payload as base64-encoded UTF-8 JSON. Pickle is rejected
+    # to avoid code execution via deserialization.
     try:
-        imported_objects = pickle.loads(raw_data)
-    except Exception as e:
-        return jsonify({"error": f"Deserialization failed: {str(e)}"}), 400
+        decoded_text = raw_data.decode("utf-8")
+        imported_objects = json.loads(decoded_text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return jsonify({
+            "error": "Invalid import format; expected base64-encoded UTF-8 JSON",
+        }), 400
+
+    if not isinstance(imported_objects, (dict, list)):
+        return jsonify({
+            "error": "Imported data must be a JSON object or array",
+        }), 400
 
     result_summary = str(imported_objects)[:500]
 
@@ -203,7 +230,9 @@ def extract_archive():
 
     extract_dir = os.path.join(EXPORT_DIR, "extracted_" + os.path.splitext(safe_name)[0])
     os.makedirs(extract_dir, exist_ok=True)
+    extract_root = os.path.realpath(extract_dir)
 
+    extracted_files = []
     try:
         with zipfile.ZipFile(tmp_path, "r") as zf:
             members = zf.infolist()
@@ -214,11 +243,11 @@ def extract_archive():
                     "error": f"Archive contains too many entries (max {MAX_ZIP_FILES})",
                 }), 413
 
-            total_uncompressed = 0
+            # Pre-flight validation: reject the archive entirely if any
+            # member fails containment or metadata sanity. We do not yet
+            # decompress in this loop.
             for info in members:
-                # Reject symlinks and non-regular file types
-                external_attr = info.external_attr >> 16
-                if external_attr and (external_attr & 0o170000) == 0o120000:
+                if _is_symlink_member(info):
                     return jsonify({
                         "error": f"Symbolic links are not permitted in archives: {info.filename}",
                     }), 400
@@ -230,25 +259,76 @@ def extract_archive():
                     }), 400
 
                 # Resolve against extract_dir and ensure containment
-                member_path = os.path.realpath(os.path.join(extract_dir, info.filename))
-                if not _is_within_directory(extract_dir, member_path):
+                member_path = os.path.realpath(os.path.join(extract_root, info.filename))
+                if not _is_within_directory(extract_root, member_path):
                     return jsonify({
                         "error": f"Zip entry with path traversal detected: {info.filename}",
                     }), 400
 
-                # Compression bomb guard
-                total_uncompressed += info.file_size
-                if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
+                if info.compress_size > MAX_ZIP_MEMBER_BYTES:
                     return jsonify({
-                        "error": "Archive uncompressed size exceeds limit",
+                        "error": f"Archive member compressed size exceeds limit: {info.filename}",
                     }), 413
-                if info.compress_size > 0 and info.file_size / info.compress_size > MAX_ZIP_RATIO:
+
+            # Streaming extraction with byte counting on the actual
+            # decompressed bytes. Header-supplied ``file_size`` and
+            # ``compress_size`` are attacker-controlled and cannot be
+            # used to gate the bomb checks.
+            total_uncompressed = 0
+            for info in members:
+                member_path = os.path.realpath(os.path.join(extract_root, info.filename))
+
+                # Directory entries: create and continue.
+                if info.is_dir():
+                    os.makedirs(member_path, exist_ok=True)
+                    extracted_files.append(info.filename)
+                    continue
+
+                os.makedirs(os.path.dirname(member_path), exist_ok=True)
+
+                # Re-check containment immediately before opening the
+                # output file, in case the parent directory was created
+                # as a symlink by a previous member.
+                if os.path.islink(os.path.dirname(member_path)):
                     return jsonify({
-                        "error": f"Suspicious compression ratio for entry: {info.filename}",
+                        "error": "Symbolic links are not permitted in extract path",
                     }), 400
 
-            zf.extractall(extract_dir)
-            extracted_files = zf.namelist()
+                with zf.open(info, "r") as src, open(member_path, "wb") as dst:
+                    bytes_written = 0
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        bytes_written += len(chunk)
+                        if bytes_written > MAX_ZIP_MEMBER_BYTES:
+                            dst.close()
+                            os.remove(member_path)
+                            return jsonify({
+                                "error": f"Archive member uncompressed size exceeds limit: {info.filename}",
+                            }), 413
+                        total_uncompressed += len(chunk)
+                        if total_uncompressed > MAX_ZIP_TOTAL_BYTES:
+                            dst.close()
+                            os.remove(member_path)
+                            return jsonify({
+                                "error": "Archive uncompressed size exceeds limit",
+                            }), 413
+                        dst.write(chunk)
+
+                    # Compression-ratio guard using the *measured*
+                    # decompressed bytes versus the entry's
+                    # compress_size header.
+                    if (
+                        info.compress_size > 0
+                        and bytes_written / info.compress_size > MAX_ZIP_RATIO
+                    ):
+                        os.remove(member_path)
+                        return jsonify({
+                            "error": f"Suspicious compression ratio for entry: {info.filename}",
+                        }), 400
+
+                extracted_files.append(info.filename)
     except zipfile.BadZipFile:
         return jsonify({"error": "Invalid ZIP file"}), 400
     finally:

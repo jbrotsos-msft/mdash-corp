@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 
+from models.auth import require_auth
 from models.database import ORDERS
 
 coupons_bp = Blueprint("coupons", __name__)
@@ -64,12 +65,13 @@ def list_coupons():
 
 
 @coupons_bp.route("/apply", methods=["POST"])
+@require_auth
 def apply_coupon():
     """Apply a coupon code to an order.
 
     Validates the coupon exists and has not expired. Applies the discount
-    to the order total. Multiple coupons can be applied to the same order
-    for maximum savings.
+    to the order total. A given coupon code can be applied at most once
+    to a given order; the resulting total may not drop below zero.
     """
     data = request.get_json()
     if not data:
@@ -81,33 +83,46 @@ def apply_coupon():
     if not code or not order_ref:
         return jsonify({"error": "'code' and 'order_ref' required"}), 400
 
-    # Look up coupon
-    coupon = COUPONS.get(code)
-    if not coupon:
-        return jsonify({"error": "Coupon not found"}), 404
-
-    # Verify the coupon has not expired
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    if coupon["expires_at"] < today:
-        return jsonify({"error": "Coupon has expired"}), 400
-
+    # All coupon validity and order-mutation work happens inside the
+    # lock so that concurrent requests cannot bypass the usage caps or
+    # the per-order deduplication check.
     with _coupon_lock:
+        coupon = COUPONS.get(code)
+        if not coupon:
+            return jsonify({"error": "Coupon not found"}), 404
+
+        today = datetime.utcnow().strftime("%Y-%m-%d")
+        if coupon["expires_at"] < today:
+            return jsonify({"error": "Coupon has expired"}), 400
+
         if coupon["current_uses"] >= coupon["max_uses"]:
             return jsonify({"error": "Coupon usage limit reached"}), 400
 
-        # Look up order
         order = ORDERS.get(order_ref)
         if not order:
             return jsonify({"error": "Order not found"}), 404
 
-        # Apply the discount to the current order total
-        discount_amount = round(order["total"] * (coupon["discount_percent"] / 100), 2)
-        order["total"] = round(order["total"] - discount_amount, 2)
+        # Per-order ownership check: only the order owner can apply a
+        # coupon to that order. Admins may apply coupons to any order.
+        if (
+            order.get("username") != request.current_user
+            and getattr(request, "current_role", None) != "admin"
+        ):
+            return jsonify({"error": "Forbidden"}), 403
 
-        # Track the applied coupon
-        if order_ref not in ORDER_DISCOUNTS:
-            ORDER_DISCOUNTS[order_ref] = []
-        ORDER_DISCOUNTS[order_ref].append({
+        applied = ORDER_DISCOUNTS.setdefault(order_ref, [])
+        if any(item["code"] == code for item in applied):
+            return jsonify({"error": "Coupon already applied to this order"}), 409
+
+        # Apply the discount to the current order total, never below zero.
+        discount_amount = round(order["total"] * (coupon["discount_percent"] / 100), 2)
+        new_total = round(max(0.0, order["total"] - discount_amount), 2)
+        # If clamping to zero would have credited the order, cap the
+        # discount at the remaining total so accounting stays balanced.
+        discount_amount = round(order["total"] - new_total, 2)
+        order["total"] = new_total
+
+        applied.append({
             "code": code,
             "discount_percent": coupon["discount_percent"],
             "discount_amount": discount_amount,
@@ -115,11 +130,13 @@ def apply_coupon():
 
         coupon["current_uses"] += 1
 
+        coupons_applied_snapshot = list(applied)
+
     return jsonify({
         "message": f"Coupon {code} applied",
         "discount_amount": discount_amount,
         "new_total": order["total"],
-        "coupons_applied": ORDER_DISCOUNTS[order_ref],
+        "coupons_applied": coupons_applied_snapshot,
     })
 
 

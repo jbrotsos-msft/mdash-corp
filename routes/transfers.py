@@ -4,7 +4,6 @@ Handles balance transfers between user accounts. Supports sender/recipient
 validation, balance checks, and transaction history.
 """
 import threading
-import time
 from datetime import datetime
 
 from flask import Blueprint, jsonify, request
@@ -20,11 +19,13 @@ TRANSFER_LOG = []
 
 _balance_lock = threading.Lock()
 
+_STARTING_BALANCE = 1000.00
+
 
 def get_account_balance(username):
     with _balance_lock:
         if username not in ACCOUNT_BALANCES:
-            ACCOUNT_BALANCES[username] = 1000.00  # Starting balance
+            ACCOUNT_BALANCES[username] = _STARTING_BALANCE
         return ACCOUNT_BALANCES[username]
 
 
@@ -34,7 +35,10 @@ def create_transfer():
     """Transfer funds from the authenticated user to another user.
 
     Verifies the recipient exists and the sender has sufficient balance.
-    Records the transaction for audit purposes.
+    All balance reads, mutations, and ledger appends happen in a single
+    critical section so concurrent transfers cannot double-spend or
+    over-draft the sender account, and the sender cannot transfer to
+    themselves.
     """
     data = request.get_json()
     if not data:
@@ -46,7 +50,7 @@ def create_transfer():
     if not recipient or amount is None:
         return jsonify({"error": "'to' and 'amount' required"}), 400
 
-    if not isinstance(amount, (int, float)):
+    if not isinstance(amount, (int, float)) or isinstance(amount, bool):
         return jsonify({"error": "Amount must be a number"}), 400
 
     if amount <= 0:
@@ -56,35 +60,34 @@ def create_transfer():
         return jsonify({"error": "Recipient not found"}), 404
 
     sender = request.current_user
-    sender_balance = get_account_balance(sender)
+    if recipient == sender:
+        return jsonify({"error": "Self-transfer not allowed"}), 400
 
-    if sender_balance < amount:
-        return jsonify({"error": "Insufficient balance"}), 400
+    with _balance_lock:
+        sender_balance = ACCOUNT_BALANCES.setdefault(sender, _STARTING_BALANCE)
+        recipient_balance = ACCOUNT_BALANCES.setdefault(recipient, _STARTING_BALANCE)
 
-    # Brief settlement wait for the downstream ledger handoff
-    time.sleep(0.05)
+        if sender_balance < amount:
+            return jsonify({"error": "Insufficient balance"}), 400
 
-    # Deduct from sender
-    ACCOUNT_BALANCES[sender] = get_account_balance(sender) - amount
+        ACCOUNT_BALANCES[sender] = sender_balance - amount
+        ACCOUNT_BALANCES[recipient] = recipient_balance + amount
 
-    # Credit to recipient
-    ACCOUNT_BALANCES[recipient] = get_account_balance(recipient) + amount
-
-    # Record transaction
-    txn = {
-        "id": f"TXN-{len(TRANSFER_LOG) + 1:06d}",
-        "from": sender,
-        "to": recipient,
-        "amount": amount,
-        "timestamp": datetime.utcnow().isoformat(),
-        "status": "completed",
-    }
-    TRANSFER_LOG.append(txn)
+        txn = {
+            "id": f"TXN-{len(TRANSFER_LOG) + 1:06d}",
+            "from": sender,
+            "to": recipient,
+            "amount": amount,
+            "timestamp": datetime.utcnow().isoformat(),
+            "status": "completed",
+        }
+        TRANSFER_LOG.append(txn)
+        new_balance = ACCOUNT_BALANCES[sender]
 
     return jsonify({
         "message": "Transfer completed",
         "transaction": txn,
-        "new_balance": ACCOUNT_BALANCES[sender],
+        "new_balance": new_balance,
     })
 
 

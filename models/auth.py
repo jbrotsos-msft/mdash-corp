@@ -5,15 +5,23 @@ and role-based access control.
 """
 import functools
 import hashlib
+import hmac
 import logging
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 
 import jwt
 from flask import jsonify, request
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from models.database import USERS
+
+_LEGACY_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_DUMMY_KDF_HASH = generate_password_hash(
+    "invalid-password-padding", method="pbkdf2:sha256:600000"
+)
 
 log = logging.getLogger(__name__)
 
@@ -105,11 +113,37 @@ def require_admin(f):
 
 
 def verify_password(username, password):
-    """Verify a username/password combination against stored hash."""
-    user = USERS.get(username)
-    if not user:
+    """Verify a username/password combination against the stored hash.
+
+    The verifier always performs a salted KDF comparison so that the
+    response timing does not reveal whether a username exists. Stored
+    legacy unsalted SHA-256 digests are accepted once and immediately
+    re-hashed with a salted KDF on successful login.
+    """
+    if not isinstance(password, str):
+        # Still spend time on a KDF comparison so the failure path is
+        # not measurably faster for non-string inputs.
+        check_password_hash(_DUMMY_KDF_HASH, "")
         return None
-    password_hash = hashlib.sha256(password.encode()).hexdigest()
-    if password_hash != user["password_hash"]:
+
+    user = USERS.get(username)
+    stored_hash = user["password_hash"] if user else None
+
+    if stored_hash and _LEGACY_SHA256_RE.fullmatch(stored_hash):
+        legacy_hash = hashlib.sha256(password.encode()).hexdigest()
+        # Constant-time comparison plus a dummy KDF call to keep the
+        # legacy-branch timing comparable to the salted-KDF branch.
+        check_password_hash(_DUMMY_KDF_HASH, password)
+        if hmac.compare_digest(stored_hash, legacy_hash):
+            user["password_hash"] = generate_password_hash(
+                password, method="pbkdf2:sha256:600000"
+            )
+            return user
+        return None
+
+    expected_hash = stored_hash if stored_hash else _DUMMY_KDF_HASH
+    if not check_password_hash(expected_hash, password):
+        return None
+    if user is None:
         return None
     return user
